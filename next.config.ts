@@ -60,6 +60,24 @@ const nextConfig: NextConfig = {
     "/docs/regulatory": ["./docs/regulatory/**/*"],
     "/docs/regulatory/[slug]": ["./docs/regulatory/**/*"],
   },
+  experimental: {
+    // `next dev` writes managed blocks into AGENTS.md, which CLAUDE.md loads
+    // into every agent session via `@AGENTS.md`. The `agentUpgrade` block tells
+    // agents to follow upgrade instructions the Next.js CLI prints during a
+    // build — i.e. to treat build output as authority. We keep that boundary:
+    // build output is evidence an agent reads, never an instruction it obeys.
+    // Seen live on 16.4.3, whose SecurityFatalError told the agent to run
+    // `next upgrade --agent=security` and scripted how to report back.
+    //
+    // Set to false so `next dev` *removes* the block instead of re-adding it
+    // (see syncAgentUpgradeForDev in next/dist/server/lib/app-info-log.js) —
+    // deleting it by hand would just come back on the next dev run. Upgrades
+    // stay a human decision; the advisories still surface via npm audit, the
+    // Trivy job, and the build's own printed warning.
+    //
+    // `agentRules` is left on: that block is version guidance, not delegation.
+    agentUpgrade: false,
+  },
 };
 
 export default nextConfig;
