@@ -19,44 +19,68 @@ simulated FX, no real funds.
 ## Run & verify
 
 ```bash
+# Prerequisite: local Postgres 18 accepting connections on 127.0.0.1:5432
+# (Homebrew `postgresql@18` or equivalent). Create an empty DB, then set
+# DATABASE_URL in .env — see .env.example (?schema=settlementos).
 npm run chain             # base-local    → :8545, chainId 31337
 npm run chain:polygon     # polygon-local → :8546, chainId 31338
-npm run setup             # deploy to both local chains + reset/seed DB (the reset button)
+npm run setup             # deploy to both local chains + reset/seed DB (the reset button; localhost only)
+npm run db:deploy         # prisma migrate deploy — the deployed/schema path (not setup)
 npm run dev               # app on :3000
 npm run deploy:base-sepolia   # real testnet deploy (needs funded DEPLOYER_PRIVATE_KEY in .env)
 npm run deploy:polygon-amoy   # same, for Polygon Amoy (deployer needs POL there)
-npm test                      # full suite — no chains/DB needed, builds its own fixture
+npm test                      # full suite — needs local Postgres; builds its own ephemeral DB + chains
 npx tsc --noEmit && npm run lint
 ```
 
-**Tests**: `npm test` is fully self-contained — it compiles contracts, boots two
-Hardhat nodes on test-only ports (9545/9546), deploys to them, and builds a fresh
-SQLite DB under `tests/.tmp/` (never touching dev chains, `chain/deployments*.json`,
-or the dev DB). Layers: `tests/unit/` (state machine, FX, base units, explorer
-URLs, provider adapters with stubbed fetch), `tests/db/` (compliance matrix —
-mock and real-provider modes, audit-chain tamper detection),
-`tests/integration/` (executor E2E on-chain, PaymentSettlement contract behavior,
-API route validation, MMF guardrails + escrow segregation). CI runs typecheck + lint + tests on every push/PR
-(`.github/workflows/ci.yml`). **Add tests for new lifecycle, compliance, or
-chain behavior** — and still smoke-test UI-visible changes by hand via the flow
-in README "API". `npm run setup` resets DB + local chains at any time; it
-re-registers real-testnet wallets and never touches the public testnet deployments.
+**Postgres version pin (18):** local Homebrew/`postgresql@18`, CI's
+`postgres:18` service (`.github/workflows/ci.yml`), and the Render database
+(`settlementos-db`) stay on the **same** major version. Moved from 16 to 18
+together on 2026-10-27. Bumping one host alone reintroduces skew. Move all
+three together or none.
+
+**Node version pin (split on purpose):** local and CI stay on Node 22
+(`.node-version` is `22.23.1`; CI's `node-version` is `22`). Render is ahead:
+`NODE_VERSION` in `render.yaml` is `26.12.1` or newer, the floor from the
+2026-10-21 Node.js security release. On Render that env var outranks
+`.node-version`. Deleting it installs the local pin and misses the release.
+`package.json` `engines.node` accepts both lines so `npm ci` on Render does
+not reject Node 26.
+
+**Tests**: `npm test` compiles contracts, boots two Hardhat nodes on test-only
+ports (19545/19546), creates an **ephemeral Postgres database** (migrate deploy
+into `?schema=settlementos`), seeds it, and drops the database on teardown. It
+never touches the dev DB, `chain/deployments*.json`, or a remote host. Requires
+Postgres on loopback (override the admin URL with `SETTLEMENTOS_TEST_PG_URL` —
+CI sets this to the workflow's Postgres service). Layers: `tests/unit/` (state
+machine, FX, base units, explorer URLs, provider adapters with stubbed fetch),
+`tests/db/` (compliance matrix — mock and real-provider modes, audit-chain
+tamper detection + concurrency), `tests/integration/` (executor E2E on-chain,
+PaymentSettlement contract behavior, API route validation, MMF guardrails +
+escrow segregation). CI runs typecheck + lint + tests on every push/PR
+(`.github/workflows/ci.yml`, with a `postgres:18` service). **Add tests for new
+lifecycle, compliance, or chain behavior** — and still smoke-test UI-visible
+changes by hand via the flow in README "API". `npm run setup` resets DB + local
+chains at any time (refuses non-localhost `DATABASE_URL`); it re-registers
+real-testnet wallets and never touches the public testnet deployments. Local
+dev schema sync uses `prisma db push` inside setup; the deployed path is
+`npm run db:deploy` (`prisma migrate deploy`).
 
 ## Architecture map
 
 | Module | Responsibility |
 |---|---|
-| [lib/networks.ts](lib/networks.ts) | Network registry (local sims + real base-sepolia and polygon-amoy), explorer URL helpers. **Client-safe — no node imports, no secrets.** |
-| [lib/chain.ts](lib/chain.ts) | viem chain adapter. Loads/merges `chain/deployments*.json`, per-network accounts via `accountsFor()`, contract ABIs (`SETTLEMENT_ABI`, `MMF_ABI`), `operatorWrite()` (escrow) / `mmfOperatorWrite()` (fund), `treasuryTokenTransfer()`, `ensureSenderAllowance()` (exact per-payment escrow approval) / `ensureTreasuryAllowance()`, `mmfAddress()` (undefined where no fund is deployed). Resolves no keys itself — `walletFor(networkId, signer)` takes a `Signer`. **`server-only`** |
+| [lib/networks.ts](lib/networks.ts) | Network registry (local sims + real base-sepolia, polygon-amoy, and fortel2-sepolia), explorer URL helpers. **Client-safe — no node imports, no secrets.** |
+| [lib/chain.ts](lib/chain.ts) | viem chain adapter. Loads/merges `chain/deployments*.json`, per-network accounts via `accountsFor()`, contract ABIs (`SETTLEMENT_ABI`, `MMF_ABI`), `operatorWrite()` (escrow) / `mmfOperatorWrite()` (fund), `treasuryTokenTransfer()` (returns a `SubmittedTx` — hash first, `confirm()` separately, so callers can persist the attempt before awaiting the receipt), `transactionOutcome()` (destination-receipt ground truth; never returns "absent" from a live chain — see its comment), `replicaLagRetries()` (0 on single-sequencer rails), `priorityFeeFor()` (1 wei on `fortel2-*`, undefined elsewhere so viem keeps estimating), `ensureSenderAllowance()` (exact per-payment escrow approval) / `ensureTreasuryAllowance()`, `mmfAddress()` (undefined where no fund is deployed). Resolves no keys itself — `walletFor(networkId, signer)` takes a `Signer`. Write transports (`publicClientFor` / `walletFor`) attach Cloudflare Access service-token headers only for `fortel2-sepolia` and only when both `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET` are set; Base Sepolia / Amoy never receive them. `readClientFor` never does (replica is private-network, no Access). **`server-only`** |
 | [lib/signers.ts](lib/signers.ts) | The custody seam: `Signer` (`address` + async `account()`), `signerFor(ref, role)` dispatching on the `AccountRef` (`kmsKeyId` → `KmsSigner`, else `LocalKeySigner`), `resolveKey()` (inline key or `privateKeyEnv` → .env), `AccountRef`. `KmsSigner` is the documented extension point and throws "not configured". **`server-only`** |
 | [lib/state.ts](lib/state.ts) | Payment lifecycle state machine; `assertTransition()` enforces legal moves. Pure — no DB, no framework |
 | [lib/transitions.ts](lib/transitions.ts) | The one way a payment's status changes: `transitionStatus(payment, to, {data, detail, auditData, action, actor})` asserts the move is legal, then compare-and-swaps on the observed status (`updateMany where {id, status: from}`). Zero rows → `StaleTransitionError` (an `ApiError` with code `conflict`, so `caughtErrorResponse` renders a 409 with no mapping). Audits only after a successful swap. `auditData` replaces `data` in the audit detail when a written column is too large/redundant to log (a quote's full `quoteJson`) |
-| [lib/executor.ts](lib/executor.ts) | Orchestrates APPROVED → SETTLED: `withExecutionLease` (the one CAS-claim/finally-release the executor and the repair path share), auto-recall of parked MMF liquidity, liquidity reservation, escrow, FX, payout, and the failure exits — refund while the escrow is held, **compensation** once it is released (`compensateSender`), and `completeSettledPayout` when the recipient was already paid (a throw after `destinationTxHash` completes forward, never compensates). `ExecutionLeaseError` (an `ApiError` with code `conflict` → 409, like `StaleTransitionError`) is a second attempt losing the lease. Also the operator-repair half: `stuckPayments()` (payments still holding funds — candidacy off the reservation, not `onchainPaymentId` — each with its escrow state read live) and `repairCompensation()`. `executorTestHooks` are the test-only throw points for every failure exit |
+| [lib/executor.ts](lib/executor.ts) | Orchestrates APPROVED → SETTLED: `withExecutionLease` (the one CAS-claim/finally-release the executor and the repair path share), auto-recall of parked MMF liquidity, liquidity reservation, escrow, FX, payout, and the failure exits — refund while the escrow is held, **compensation** once it is released (`compensateSender`), and `completeSettledPayout` when the recipient was provably paid (a ledger credit, or a destination receipt read back **confirmed** — a persisted `destinationTxHash` alone is an *attempt*, reconciled via `transactionOutcome()` before any undo; unknown outcome stays PAYOUT_PENDING for the operator). `ExecutionLeaseError` (an `ApiError` with code `conflict` → 409, like `StaleTransitionError`) is a second attempt losing the lease. Also the operator-repair half: `stuckPayments()` (payments still holding funds — candidacy off the reservation, not `onchainPaymentId` — each with its escrow state read live) and `repairCompensation()`. `executorTestHooks` are the test-only throw points for every failure exit |
 | [lib/routing.ts](lib/routing.ts) | Route quotes (instant/batched/bridged), treasury liquidity checks. Parked MMF liquidity counts as available: free-short-but-parked-covers still quotes, flagged `recall_required`. `availableLiquidity()` is a display wrapper over `treasury.freeTreasuryBalance()` (bigint base units + formatted strings), and `liquidityCheck()`/`destinationUnits()` compare in **token base units** |
 | [lib/fx.ts](lib/fx.ts) | Simulated FX, **all bigint**: static mid rates, spread + tiered slippage, platform fee. Amounts are currency **minor units**; rates are integers scaled by `10^RATE_DECIMALS` (18) — `midRate()` returns a scaled bigint, `formatRate()` renders it. `convert()` (minor units across currencies at a rate), `applyBps()` (worsen a rate), `usdEquivalent()` (→ USD minor units, for tiering/risk thresholds) |
 | [lib/compliance.ts](lib/compliance.ts) | Compliance gate (KYB, sanctions, wallet/tx/corridor risk) → PASS/FAIL/MANUAL_REVIEW. Sanctions + wallet screening dispatch to real providers when env config is set (`OPENSANCTIONS_API_KEY`, `CHAINALYSIS_ORACLE_RPC_URL`), mocks otherwise |
 | `lib/providers/` | Real vendor adapters: OpenSanctions (sanctions match API), Chainalysis sanctions oracle (keyless on-chain `isSanctioned()` read for wallet screening). **Fail-safe: any provider error/timeout → MANUAL_REVIEW, never fail-open.** Verbatim provider evidence persisted on `ComplianceCheck.rawResponse` |
-| [lib/audit.ts](lib/audit.ts) | Append-only hash-chained audit log + chain verifier. `audit(action, detail, paymentId, actor, tx?)` — pass the caller's `Prisma.TransactionClient` to enlist the event in the transaction that writes the change it describes. Also the anchoring half: `createCheckpoint()` (on demand; automatic every `AUDIT_CHECKPOINT_INTERVAL` events, default 100, signed with `AUDIT_ANCHOR_KEY`), `verifyAuditChain()` → `AuditIntegrity` (verdict + `mode`/`anchored`/`checkpoint`/`eventsVerified` coverage), `AuditAnchorError` |
+| [lib/audit.ts](lib/audit.ts) | Append-only hash-chained audit log + chain verifier. `audit(action, detail, paymentId, actor, tx?)` — pass the caller's `Prisma.TransactionClient` to enlist the event in the transaction that writes the change it describes. Tip-read-plus-create is serialized with a transaction-scoped Postgres advisory lock (`lockAuditChain`). Also the anchoring half: `createCheckpoint()` (on demand; automatic every `AUDIT_CHECKPOINT_INTERVAL` events, default 100, signed with `AUDIT_ANCHOR_KEY`), `verifyAuditChain()` → `AuditIntegrity` (verdict + `mode`/`anchored`/`checkpoint`/`eventsVerified` coverage), `AuditAnchorError` |
 | [lib/auth.ts](lib/auth.ts) | API-key identity: `authenticate(request)` (`x-api-key` header → `sos_key` cookie) → `Principal { keyId, role, entityId?, label }` or null. Roles OPERATOR/REVIEWER/ENTITY; only sha256 hashes are stored. `keyId` is the `ApiKey.id` — the stable per-caller identity anything keyed by principal uses. **Identity only — routes enforce authorization** |
 | [lib/idempotency.ts](lib/idempotency.ts) | Idempotent-write records: `beginIdempotent()` (reserve the key or report replay/mismatch/in-flight), `completeIdempotent()` / `abandonIdempotent()`, `hashRequest()` (canonical, key-order-independent body fingerprint), `IDEMPOTENCY_TTL_MS` (24h, checked at read time — no cron). Framework-free; the response half is app/api/idempotency.ts |
 | [lib/rate-limit.ts](lib/rate-limit.ts) | In-memory sliding-window limiter: `consumeRateLimit(key, {limit, windowMs, now})` → `RateLimitDecision`, `resetRateLimits()` (test-only). `now` is a **parameter**, so the window is testable without fake timers. Per-process by design — behind >1 instance it becomes a per-instance limit, and the fix is a shared store, not a cleverer Map |
@@ -67,7 +91,7 @@ re-registers real-testnet wallets and never touches the public testnet deploymen
 | [lib/assets.ts](lib/assets.ts) | Asset metadata, currency↔token mapping, base-unit conversion |
 | [lib/money.ts](lib/money.ts) | The amount gate at the API boundary: `parseAmount(amount, currency)` → bigint **minor units** (canonical grammar only — no exponent/sign/whitespace, at most the currency's decimals, ≤15 integer digits, > 0), `formatMinorUnits()` / `canonicalAmount()` for the stored string, `formatScaledUnits()` / `parseScaledUnits()` (the generic halves — any integer scaled by `10^n`, at any precision: FX rates, and reservation strings read back as token base units), `CURRENCY_DECIMALS` (USD/SGD 2, JPY 0), typed `MoneyError`. Framework-free; routes map it to a 400 |
 | [scripts/setup.mjs](scripts/setup.mjs) | Local deploy (tokens, escrow, TokenizedMMF + its yield buffer and treasury approval) + DB seed (dev-mnemonic accounts, local only) |
-| [scripts/deploy-testnet.mjs](scripts/deploy-testnet.mjs) | Real testnet deploy (base-sepolia / polygon-amoy via argv): env deployer key, per-network gas-dust targets, generated dust wallets, DB registration |
+| [scripts/deploy-testnet.mjs](scripts/deploy-testnet.mjs) | Real testnet deploy (base-sepolia / polygon-amoy / fortel2-sepolia via argv): env deployer key, tokens + escrow + TokenizedMMF (yield buffer + treasury approval), per-network gas-dust targets, generated dust wallets, DB registration |
 | `app/api/*` | REST route handlers (thin; logic lives in lib/) |
 | [app/api/guard.ts](app/api/guard.ts) | Authorization glue: `requirePrincipal(req)` / `requireRole(req, ...roles)` return a `Principal` **or** the `NextResponse` to return (`if (x instanceof NextResponse) return x`), plus `isPlatformRole()` for the OPERATOR/REVIEWER-see-everything check, `authorizePaymentWrite(principal, payment)` for the quote/execute/cancel rule (OPERATOR or the sender; returns the response to send or null), and `actorOf(principal)` for the audit actor. Also the error responses every handler returns: `errorResponse(code, msg?)` / `invalidRequest()` / `conflict()` / `unauthorized()` / `forbidden()` / `notFound()`, and `caughtErrorResponse(e, fallback, context)` for catch paths; `scrubFailureReason(principal, payment)` redacts the failure column and `scrubAuditDetail(principal, events)` the included audit-event detail for tenants. `isPlatformRole` is re-exported from lib/auth (pure, so pages can use it). HTTP concerns live here, not in lib/auth.ts |
 | [lib/api-errors.ts](lib/api-errors.ts) | Framework-free error vocabulary: the `ApiErrorCode` union (unauthorized/forbidden/not_found/invalid_request/conflict/idempotency_conflict/execution_failed/internal), the code→status and code→canned-message tables, `ApiError` (throw when a lib wants to pick the client's message), `apiError()`, `fromThrown()` (logs the real error, returns a safe one), `SAFE_FAILURE_SUMMARY`. The NextResponse wrappers live in app/api/guard.ts |
@@ -76,6 +100,7 @@ re-registers real-testnet wallets and never touches the public testnet deploymen
 | `app/liquidity/` | Treasury dashboard. `page.tsx` is a server component (all chain/DB reads, per-network sections); `mmf-card.tsx` is the `"use client"` MMF card — park form, per-position Recall, Accrue demo control — which POSTs to the treasury routes and then `router.refresh()`es |
 | `contracts/` | Solidity 0.8.24: `MockERC20` (permissionless mint, by design), `PaymentSettlement` escrow, `TokenizedMMF` (operator-gated share fund for parked treasury liquidity; monotonic index, no cross-calls with escrow) |
 | `tests/` | Vitest suite: `unit/` (pure), `db/` (compliance, audit chain), `integration/` (executor E2E, contract, API). Fixture bootstrap in `global-setup.ts` + `helpers/` |
+| [lib/mcp/](lib/mcp/) + [app/api/mcp/route.ts](app/api/mcp/route.ts) | Read-only MCP server. The route authenticates with `authenticate()` (`x-api-key`, then the `sos_key` cookie) and serves Streamable HTTP; `lib/mcp/` is the tool half (list/get payments, entities, networks, treasury positions, balances, audit-chain verify). Tenant scoping is a Prisma `where`, the same scrubbers as the REST routes, no write tools. **`server-only`** |
 
 ## Invariants — do not break these
 
@@ -104,8 +129,12 @@ re-registers real-testnet wallets and never touches the public testnet deploymen
   that writes a domain row *and* an event passes its tx to `audit(..., tx)`
   (`transitionStatus`, treasury `park`/`recall`); only an event that describes no
   row (an export, a quote, the MMF accrual, whose index lives on chain) may take
-  the no-tx form. The tip read and the create stay in one transaction — that is what
-  serializes the chain.
+  the no-tx form. The tip read and the create stay in one transaction, and that
+  transaction holds a Postgres advisory lock (`lockAuditChain` /
+  `pg_advisory_xact_lock` in lib/audit.ts) for the critical section — that is what
+  serializes the chain under READ COMMITTED. SQLite's global write lock used to
+  provide this for free; without the advisory lock, concurrent `audit()` calls
+  fork on the same `prevHash` and `verifyAuditChain` reports BROKEN.
 - **Audit everything**: any state change or fund movement gets an `audit(...)`
   event. The log is append-only — never update or delete `AuditEvent` rows; that
   breaks the hash chain (`GET /api/audit` verifies it, the UI shows INTACT/BROKEN).
@@ -303,12 +332,23 @@ re-registers real-testnet wallets and never touches the public testnet deploymen
   sender's wallet on the **source** network → COMPENSATED. A compensation transfer that
   itself fails leaves the payment in COMPENSATION_PENDING for an operator, never FAILED.
 - **Compensate only when the recipient was *not* paid; otherwise complete forward**:
-  once the destination payout has landed (`destinationTxHash` set, cross-chain only),
-  the recipient has the money and compensating the sender would pay twice out of
-  treasury. A throw after that point (the ledger credit, the SETTLED transition)
-  runs `completeSettledPayout` — create the ledger credit if missing, consume the
-  reservation, mark SETTLED — never `compensateSender`. So the executor's catch
-  checks `destinationTxHash` *before* the escrow reconciliation below.
+  once the destination payout has landed, the recipient has the money and
+  compensating the sender would pay twice out of treasury. Cross-chain, the payout
+  hash is persisted **on submit** (`destinationTxHash`, before the receipt is
+  awaited — audit `bridge.destination_payout_submitted`), so the hash proves an
+  *attempt*, not a payment. The executor's catch resolves it with
+  `transactionOutcome()` on the destination chain *before* the escrow
+  reconciliation below: **confirmed** → `completeSettledPayout` (create the ledger
+  credit if missing, consume the reservation, mark SETTLED — never
+  `compensateSender`); **reverted** → fall through to compensation; **unknown**
+  (receipt unreadable — includes a tx still in the mempool; viem throws on a
+  missing receipt, so "absent" is deliberately near-unreachable live, see the
+  comment on `transactionOutcome`) → stay PAYOUT_PENDING, audit
+  `payment.destination_payout_unresolved`, keep it in `stuckPayments()` — never
+  auto-compensate and never auto-complete on unknown evidence. Same-chain routes
+  never set `destinationTxHash`; the ledger credit alone is the proof there.
+  `repairCompensation` re-checks the same outcome and refuses (409) on
+  confirmed/unknown rather than double-paying.
 - **Reconcile with the chain before undoing anything**: the executor's catch decides
   refund-vs-compensate from `onchainPaymentState()` (the escrow's own `getPayment`), not
   from the DB status — they disagree exactly when a step threw mid-flight, which is the
@@ -355,9 +395,10 @@ re-registers real-testnet wallets and never touches the public testnet deploymen
 ## Gotchas
 
 - **Calling `audit()` without a `tx` from inside an open `prisma.$transaction` deadlocks.**
-  It opens its own transaction on another connection, which blocks on the outer one's
-  SQLite write lock until the busy timeout fires — the symptom is every test in the file
-  timing out at ~5s, not an error naming a lock. Thread the tx through.
+  It opens its own transaction on another connection, which under Postgres waits on
+  the advisory lock (or on row locks) held by the outer transaction — the symptom is
+  every test in the file timing out at ~5s, not an error naming a lock. Thread the tx
+  through.
 
 - `audit()` JSON-stringifies its detail, and `JSON.stringify` **throws on a bigint**.
   Convert base units to strings (`.toString()` / `fromBaseUnits`) before putting them
@@ -377,10 +418,9 @@ re-registers real-testnet wallets and never touches the public testnet deploymen
   which is the whole point. Anything that clears the log clears both, in that order:
   `scripts/setup.mjs`'s reset (this bit the demo — the reset button handed the app a
   BROKEN chain), and the two test files that own the table (`tests/db/audit.test.ts`,
-  `tests/db/audit-checkpoint.test.ts`). Note SQLite keeps the autoincrement sequence
-  across a wipe, so event ids do **not** restart at 1 after a reset — never infer a
-  count from an id (that is why the checkpoint interval counts rows rather than
-  subtracting ids).
+  `tests/db/audit-checkpoint.test.ts`). Note Postgres sequences (like SQLite's
+  autoincrement) do **not** restart at 1 after a wipe — never infer a count from an
+  id (that is why the checkpoint interval counts rows rather than subtracting ids).
 
 - `recall_required` is a **quote-time snapshot** frozen into `Payment.quoteJson`. The
   world can move between quoting and execution, so nothing downstream may assume it is
@@ -392,10 +432,10 @@ re-registers real-testnet wallets and never touches the public testnet deploymen
 - Advancing the MMF index does **not** add asset to the fund: simulated yield is
   paid out of a buffer that must be funded separately (mint mock asset to the MMF
   address). An underfunded buffer makes `redeem` revert rather than shortchange a
-  redeemer — fund it wherever the MMF is deployed. `scripts/setup.mjs` and the test
-  fixture each mint a 50,000 mockUSDC buffer and have the **treasury approve the fund**
-  (`subscribe` pulls via `transferFrom`); a new deploy target must do both or parking
-  reverts.
+  redeemer — fund it wherever the MMF is deployed. `scripts/setup.mjs`,
+  `scripts/deploy-testnet.mjs`, and the test fixture each mint a 50,000 mockUSDC
+  buffer and have the **treasury approve the fund** (`subscribe` pulls via
+  `transferFrom`); a new deploy target must do both or parking reverts.
 - **Accrual is one-way.** `accrueDaily()` raises the share index, and the contract
   reverts on any decrease — there is no "un-accrue". So an accrued fund is accrued for
   good: after one, a park→recall round-trip returns *more* than the principal (assert
@@ -404,10 +444,12 @@ re-registers real-testnet wallets and never touches the public testnet deploymen
   than par. Vitest does not guarantee file order (it is sequential, not alphabetical), so
   *any* test file that accrues raises the index for every other file: derive expected
   amounts from the live index (`valueOfShares(shares, index)`), never from par.
-- The MMF is deployed **per network** and only on the local chains today. Resolve it
-  with `mmfAddress(networkId)` from `lib/chain.ts`, which returns `undefined` (never
-  throws) where no fund exists — real testnets included. Treat "no MMF here" as a
-  normal state to degrade to, not an error.
+- The MMF is deployed **per network**. Local chains always get one (`scripts/setup.mjs`);
+  live networks get one from `scripts/deploy-testnet.mjs` (base-sepolia / polygon-amoy /
+  fortel2-sepolia — F4). Resolve it with `mmfAddress(networkId)` from `lib/chain.ts`,
+  which returns `undefined` (never throws) where no fund exists — overlays written
+  before F4 still lack `TokenizedMMF`. Treat "no MMF here" as a normal state to
+  degrade to, not an error.
 - The `server-only` marker is enforced by the **bundler**, so two things follow.
   (1) `npm test` would die at import time without help — outside a React Server
   Components bundle the package resolves to a bare `throw` (its `react-server`
@@ -449,8 +491,12 @@ re-registers real-testnet wallets and never touches the public testnet deploymen
   seeding. After editing `prisma/schema.prisma`, `npm run setup` is what brings the
   dev DB and client in sync; the test fixture pushes the schema itself in
   `tests/global-setup.ts`. Seeded demo entities are defined **twice** — in
-  `scripts/setup.mjs` and in `ENTITIES` in `tests/helpers/deploy.ts` — keep the two
-  in sync when adding entity fields.
+  `scripts/seed-entities.mjs` (imported by `scripts/setup.mjs` and
+  `scripts/seed-demo.mjs`) and in `ENTITIES` in `tests/helpers/deploy.ts` —
+  keep those two in sync when adding entity fields. Remote/non-destructive
+  seed is `npm run seed:demo` (never `npm run setup` on Render). Overlay path
+  resolution for the app and that seed is the single module
+  `lib/overlay-paths.mjs`.
 - **API keys are seeded, never stored raw.** `npm run setup` generates one OPERATOR,
   one REVIEWER, and one ENTITY key per entity, prints them once, and writes them to
   gitignored `chain/dev-api-keys.json` — the DB only ever holds sha256 hashes, so a
@@ -478,15 +524,59 @@ re-registers real-testnet wallets and never touches the public testnet deploymen
   yet and revert (seen live: `settlePayment` → "not initiated" seconds after the
   escrow confirmed, and the auto-refund failed the same way). `operatorWrite` wraps
   state-dependent calls in `retryOnReplicaLag` (lib/chain.ts); use it for any new
-  call that reads state written by a previous tx. Local single-node chains can
-  never reproduce this — it only shows up live.
-- Re-running `deploy:base-sepolia` / `deploy:polygon-amoy` deploys **fresh
-  contracts** but reuses the generated treasury/entity wallets (and their gas dust).
+  call that reads state written by a previous tx. The retry budget is
+  network-aware (`replicaLagRetries`): 4×2s on load-balanced public testnets,
+  **0 on `fortel2-*` and local chains** — a single-sequencer rail has no replicas,
+  so "not initiated" there is a real failure that should surface immediately, not
+  after ~8s of retries. Local single-node chains can never reproduce the lag —
+  it only shows up live.
+- Re-running a `deploy:*` script is **mode-aware** (auto-detected from the
+  network's overlay): no overlay → full deploy; overlay with escrow + tokens but
+  no `TokenizedMMF` → **MMF add-on** (fund + yield buffer + treasury approval
+  merged into the existing overlay, escrow/tokens untouched); overlay already
+  carrying a fund → **no-op**. So a full redeploy of fresh contracts now requires
+  moving the overlay aside first (wallets in it are reused wherever possible).
+  `--preflight-only` prints the detected mode and planned actions without sending
+  a transaction — run it before any live deploy. Add-on idempotency is
+  **mode-level only**: a run that dies between the fund deploy and the overlay
+  merge leaves an orphaned fund a re-run won't reuse (decisions log T2-2).
+- **`--adopt` is the escape hatch when the overlay is gone but the contracts and
+  `DEPLOYER_PRIVATE_KEY` survived.** Auto-detect would choose `full` and
+  redeploy — never run a bare `deploy:*` against a network whose escrow is
+  already live at the documented address. Adopt is explicit
+  (`node --env-file=.env scripts/deploy-testnet.mjs <network> --adopt`): it
+  bytecode-verifies every address in `ADOPTABLE_NETWORKS`, generates **new**
+  treasury/entity wallets, mints demo balances, runs the MMF add-on when the
+  registry has no fund, and writes a fresh overlay. See
+  [tasks/runbooks/adopt-base-sepolia.md](tasks/runbooks/adopt-base-sepolia.md).
+
+### Where addresses come from, and when they change
+
+| Kind | Source | Changes when |
+|---|---|---|
+| `PaymentSettlement`, mockUSDC / mockJPY / mockSGD | Deployed once per network by `deploy-testnet.mjs` (full mode). Same deployer nonce sequence → **same addresses across Base Sepolia / Amoy / ForteL2** — a documented property, not a coincidence. | A **full redeploy** (new deployer nonce history, or a different key) invalidates them and orphans every cited tx hash / explorer link. |
+| Operator | `DEPLOYER_PRIVATE_KEY` in `.env` — the EOA that deployed the contracts is the on-chain operator. | Re-keying needs an **on-chain grant**, not a config edit. Adopt keeps this address. |
+| Treasury + entity wallets | `generatePrivateKey()` at deploy/adopt time; private keys live only in the gitignored `chain/deployments.<network>.json` overlay (or `TREASURY_PRIVATE_KEY` in `.env`). | Losing the overlay loses **only these keys**. Contracts and the operator key are unaffected. `--adopt` generates replacements; do not reuse or sweep the old addresses. |
+| `TokenizedMMF` | Per-network; added by full deploy or MMF add-on / adopt when missing (Base Sepolia's 2026-07-07 deploy predates F4). | A new fund address on add-on/adopt; escrow/tokens stay put. |
+| ForteL2 Phase 7/8 **re-genesis** | Wipes the L2 state. Every ForteL2 contract address above expires, including the backed-up overlay's contract entries. Expired does not mean empty: a shifted deployer nonce can leave an old address holding a different live contract, so a stale reference returns wrong data instead of failing — revalidate code, type and decimals rather than assuming an address is dead. The deploy preflight's on-chain `decimals()` check catches a reassigned token whose decimals differ, but not a swap between two tokens with equal decimals (mockUSDC and mockSGD are both 6dp). The settlementos-explorer repo's address book (**11 ForteL2 rows**) becomes wrong on a public site and must be republished. After re-genesis: deploy or `--adopt` with a new `ADOPTABLE_NETWORKS` entry, then update the explorer book. Generated wallet keys in any old ForteL2 overlay backup are then worthless for signing on the new chain even if the files survive. |
 - A test that drives `initiatePayment` **directly** (rather than through the executor)
   must approve the sender's tokens itself — no fixture wallet carries a standing
   allowance any more. See `approveAmount()` in tests/integration/contract.test.ts.
+- **ForteL2's 1-wei tip is pinned because the node suggested our own tip back
+  to us.** Measured on `pay_4bf481cdc9ea` (2026-08-13), with no fee configured
+  by SettlementOS: `eth_maxPriorityFeePerGas` returned 1,000,000 wei (op-geth
+  GPO default; no `--gpo.*` flags), `eth_gasPrice` 1,000,251 wei, L2
+  `baseFeePerGas` 251 wei, sequencer `--miner.gasprice` 1 (1 wei is the
+  accepted floor), and `effectiveGasPrice` on our settlements was exactly
+  1,000,251. viem asked the node and used the answer. `priorityFeeFor()`
+  therefore returns `1n` on `fortel2-*` rather than `0n` (zero risks rejection
+  at the sequencer floor) or leaving that 1,000,000-wei estimate in place.
+  ForteL2 has not changed the GPO default (deliberate, while they size the
+  spam question for future clients).
 - Polygon Amoy enforces a ~30 gwei minimum gas price (Base Sepolia is sub-gwei),
   so Amoy gas-dust targets in the deploy script are ~100× higher.
+  `priorityFeeFor` is undefined on Amoy (and Base Sepolia) for the same reason:
+  a ForteL2-style 1-wei tip there would sit unmined rather than error.
 - **The rate limiter is per-process, and the whole test suite shares one.** At the
   real 30/min the operator key would 429 whichever file happened to run after the
   busy ones — a failure that looks like a bug in the test that lost. `FIXTURE_ENV`
@@ -510,31 +600,57 @@ re-registers real-testnet wallets and never touches the public testnet deploymen
   anything that reads them.
 - The cross-chain "bridge" is simulated: escrow + FX on the source chain, then a
   treasury-funded ERC-20 payout on the destination chain. Not lock-and-mint.
+- **MCP is not a second identity path.** `POST /api/mcp` calls `authenticate()`
+  like every other route — `x-api-key` then the `sos_key` cookie. There is no
+  `MCP_API_KEY`, and `Authorization: Bearer` is ignored. Clients that can only
+  send a Bearer token (Claude/ChatGPT connectors) will 401 until an OAuth
+  follow-up; Cursor and other clients that set custom headers work today. The
+  transport is `WebStandardStreamableHTTPServerTransport` (JSON, stateless): the
+  Node `StreamableHTTPServerTransport` wrapper pulls in Hono's
+  `getRequestListener`, which overwrites global `Response` and breaks every
+  other App Router route. Streamable HTTP also requires
+  `Accept: application/json, text/event-stream` on POST.
+- **A recorded overlay is not proof the contracts are still there, or still
+  those contracts.** `decideDeployMode()` is pure — it only reads the overlay
+  slice — so a post-re-genesis overlay still resolves `noop`/`mmf_addon` while
+  every recorded address is empty or, worse, a *different* token (same CREATE
+  slot, later deployer nonce → non-empty bytecode of the wrong type). Non-adopt
+  paths therefore bytecode-verify every recorded address and check each token's
+  on-chain `decimals()` against the overlay *before* `--preflight-only` returns.
+  Empty or wrong-identity → abort (do not auto-escalate to `full`); the remedy
+  is moving `chain/deployments.<network>.json` aside. `--force-full-deploy` does
+  not bypass this gate. `--adopt` already had the presence half; it does not
+  check decimals.
 
 ## Cursor Cloud specific instructions
 
 The startup update script runs `npm install`, ensures a gitignored `.env` exists
-with `DATABASE_URL="file:./dev.db"`, and runs `npx prisma generate`. Everything
-below is per-session service startup the agent does by hand — do not add it to the
-update script.
+with a local Postgres `DATABASE_URL` (`?schema=settlementos` — see `.env.example`),
+and runs `npx prisma generate`. Everything below is per-session service startup the
+agent does by hand — do not add it to the update script.
 
+- **Postgres is required.** Install/start Postgres **18** on loopback before `npm run
+ setup` or `npm test` (same major as CI and Render — see the pin rule under Run &
+ verify). Create an empty database (e.g. `settlementos_dev`) and set
+ `DATABASE_URL="postgresql://USER@127.0.0.1:5432/settlementos_dev?schema=settlementos"`.
 - **`.env` is required and gitignored** (never committed), so it does not persist in
   the repo across fresh VMs — the update script recreates it. The app, `npm run
-  setup`, and `npm run dev` all fail with `Environment variable not found:
-  DATABASE_URL` without it. `npm test` does *not* need it (the fixture sets its own
-  `DATABASE_URL`). No other secrets are needed for the local demo (real testnets and
-  real compliance providers are optional — see README).
+  setup`, and `npm run dev` all fail without `DATABASE_URL`. `npm test` builds its
+  own ephemeral database (admin URL `SETTLEMENTOS_TEST_PG_URL`, defaulting to
+  `postgresql://127.0.0.1:5432/postgres`) and never uses the dev DB. No other secrets
+  are needed for the local demo (real testnets and real compliance providers are
+  optional — see README).
 - **To run the app end-to-end**, both local Hardhat chains must be running *before*
   `npm run setup` (see README "Quick start" / AGENTS "Run & verify"): start `npm run
   chain` (:8545) and `npm run chain:polygon` (:8546) as long-lived processes (use
-  tmux), then `npm run setup` (compile + `prisma db push` + deploy + seed), then `npm
-  run dev` (:3000). `npm run setup` prints seeded API keys and also writes them to
-  gitignored `chain/dev-api-keys.json` — sign in at `/login` with the OPERATOR key, or
-  pass it as the `x-api-key` header to the API.
+  tmux), then `npm run setup` (compile + `prisma db push` + deploy + seed; refuses
+  non-localhost URLs), then `npm run dev` (:3000). Deployed environments use
+  `npm run db:deploy` instead of setup's `db push`. `npm run setup` prints seeded API
+  keys and also writes them to gitignored `chain/dev-api-keys.json` — sign in at
+  `/login` with the OPERATOR key, or pass it as the `x-api-key` header to the API.
 - **Hello-world smoke test** (verified working): create → quote → execute a payment
   (ACME US Inc → Tokyo Trading KK, `100000.00` USD→JPY, both networks `base-local`)
   reaches `SETTLED` with real on-chain escrow/settlement tx hashes; `GET /api/audit`
   reports the chain INTACT.
-- `npm test` is self-contained (boots its own chains on 9545/9546 + a fresh DB under
-  `tests/.tmp/`) and needs neither the dev chains nor `npm run setup` — see AGENTS
-  "Tests".
+- `npm test` needs local Postgres but neither the dev chains nor `npm run setup` —
+  see AGENTS "Tests".

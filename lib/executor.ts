@@ -16,7 +16,7 @@ import { audit } from "./audit";
 import { ApiError } from "./api-errors";
 import { type PaymentStatus } from "./state";
 import { transitionStatus } from "./transitions";
-import { assetForCurrency, toBaseUnits } from "./assets";
+import { assetForCurrency, toBaseUnits, type AssetSymbol } from "./assets";
 import {
   accountsFor,
   ensureSenderAllowance,
@@ -25,12 +25,14 @@ import {
   onchainPaymentState,
   operatorWrite,
   treasuryTokenTransfer,
+  transactionOutcome,
   type OnchainPaymentState,
+  type TransactionOutcome,
 } from "./chain";
 import { availableLiquidity, destinationUnits, type RouteOption } from "./routing";
-import { recallForPayment } from "./treasury";
+import { parkedBalance, recallForPayment, TreasuryError } from "./treasury";
 import { walletOnNetwork } from "./wallets";
-import { keccak256, toHex, type Address } from "viem";
+import { keccak256, toHex, type Address, type Hex } from "viem";
 
 /**
  * Someone else is already executing this payment (or it left APPROVED before we
@@ -56,10 +58,21 @@ interface ExecutorTestHooks {
   /** Throws in the payout leg, with the source chain already settled — the compensation path. */
   beforeDestinationPayout?: () => void | Promise<void>;
   /**
+   * Throws after the destination payout tx is submitted and its hash persisted,
+   * but before the receipt is awaited — the receipt-loss window where the
+   * recipient may already hold tokens while the DB has no confirmation yet.
+   */
+  afterDestinationPayoutSubmitted?: () => void | Promise<void>;
+  /**
+   * Throws after the payout hash is known in memory but before the DB persist
+   * of destinationTxHash — proves catch can still reconcile when the write fails.
+   */
+  beforeDestinationTxHashPersist?: () => void | Promise<void>;
+  /**
    * Throws *after* the destination payout has already landed (recipient paid,
-   * destinationTxHash written) but before the settlement is recorded — the path
-   * that must complete forward, never compensate, or the recipient keeps the
-   * payout while the treasury also refunds the sender.
+   * destinationTxHash written and receipt confirmed) but before the settlement
+   * is recorded — the path that must complete forward, never compensate, or the
+   * recipient keeps the payout while the treasury also refunds the sender.
    */
   afterDestinationPayout?: () => void | Promise<void>;
   /**
@@ -79,6 +92,18 @@ interface ExecutorTestHooks {
    */
   beforeCompensationTransfer?: () => void | Promise<void>;
   /**
+   * Throws after the compensation transfer is submitted and its attempt hash
+   * persisted, but before the receipt is awaited — the receipt-loss window where
+   * the sender may already hold the make-good while the DB has no confirmation.
+   */
+  afterCompensationSubmitted?: () => void | Promise<void>;
+  /**
+   * Throws after the compensation hash is known in memory but before the DB
+   * persist of compensationTxHash — proves recovery can still reconcile when
+   * the write fails (T5-3 mirror on the compensation leg).
+   */
+  beforeCompensationTxHashPersist?: () => void | Promise<void>;
+  /**
    * Force every escrow reconciliation read to come back null, as an RPC flap
    * would: the executor's catch path, stuckPayments(), and repairCompensation().
    * The catch path needs it for "settlement provably happened per the DB, but
@@ -87,6 +112,16 @@ interface ExecutorTestHooks {
    * escrow.
    */
   escrowReadFails?: boolean;
+  /**
+   * Force destination payout reconciliation to a fixed outcome instead of reading
+   * the chain — simulates an unreadable destination RPC or a reverted attempt.
+   */
+  destinationPayoutOutcome?: TransactionOutcome;
+  /**
+   * Force compensation-transfer reconciliation to a fixed outcome instead of
+   * reading the source chain — simulates an unreadable RPC or a reverted attempt.
+   */
+  compensationPayoutOutcome?: TransactionOutcome;
 }
 
 /**
@@ -129,6 +164,64 @@ async function setStatus(
 /** An entity's wallet on `networkId` — addresses differ per network. */
 function walletOn(wallets: { network: string; address: string }[], networkId: string) {
   return walletOnNetwork(wallets, networkId)!;
+}
+
+async function resolveDestinationPayoutOutcome(
+  networkId: string,
+  txHash: Hex
+): Promise<TransactionOutcome> {
+  if (executorTestHooks.destinationPayoutOutcome !== undefined) {
+    return executorTestHooks.destinationPayoutOutcome;
+  }
+  return transactionOutcome(networkId, txHash);
+}
+
+async function resolveCompensationOutcome(
+  networkId: string,
+  txHash: Hex
+): Promise<TransactionOutcome> {
+  if (executorTestHooks.compensationPayoutOutcome !== undefined) {
+    return executorTestHooks.compensationPayoutOutcome;
+  }
+  return transactionOutcome(networkId, txHash);
+}
+
+/**
+ * Read the destination chain for a persisted payout hash before deciding whether
+ * the recipient was paid. Unknown means leave the payment non-terminal — never
+ * auto-compensate and never auto-complete on unreadable evidence.
+ */
+async function reconcileDestinationPayout(
+  payment: Payment,
+  destNet: string,
+  destAmount: string,
+  reason: string
+): Promise<Payment | null> {
+  if (!payment.destinationTxHash) return null;
+
+  const outcome = await resolveDestinationPayoutOutcome(
+    destNet,
+    payment.destinationTxHash as Hex
+  );
+  if (outcome === "confirmed") {
+    return completeSettledPayout(payment, destAmount, reason, {
+      evidence: "destination_tx_hash",
+    });
+  }
+  if (outcome === "unknown") {
+    await audit(
+      "payment.destination_payout_unresolved",
+      {
+        network: destNet,
+        txHash: payment.destinationTxHash,
+        note: "destination receipt unreadable — operator action required",
+      },
+      payment.id
+    );
+    return payment;
+  }
+  // absent or reverted — fall through to source-side reconciliation.
+  return null;
 }
 
 function selectedRoute(payment: Payment): RouteOption {
@@ -230,29 +323,45 @@ async function runExecution(claimed: PaymentWithParties, leaseId: string): Promi
     };
   }
 
-  // 0. Auto-recall: the route only cleared because liquidity is parked in the
-  //    MMF, so redeem it T+0 before reserving anything against it.
-  if (route.recall_required) {
-    try {
-      // Emits a TREASURY_RECALLED per position plus one payment-linked
-      // TREASURY_AUTO_RECALLED summarizing the redemption.
-      await recallForPayment({
-        networkId: destNet,
-        asset: destAsset.symbol,
-        amount: destAmount,
-        paymentId: payment.id,
-      });
-    } catch (err) {
-      const failureReason = `Auto-recall of parked ${destAsset.symbol} on ${destNet} failed: ${
-        err instanceof Error ? err.message : String(err)
-      }`;
-      // Nothing is reserved or escrowed yet, but a stale reservation from an
-      // earlier attempt must not survive a failed payment.
-      await prisma.liquidityReservation
-        .update({ where: { paymentId: payment.id }, data: { status: "RELEASED" } })
-        .catch(() => {});
-      await setStatus(payment, "FAILED", { failureReason });
-      throw new Error(failureReason);
+  // 0. Auto-recall: when free destination liquidity is short at *execute*
+  //    time, redeem parked MMF positions T+0 before reserving. The quote's
+  //    recall_required flag is a snapshot (RPC degrade freezes it false) —
+  //    gate on the measured free balance, not the flag (AGENTS.md).
+  //    Skip the fund entirely when free covers, or when nothing is parked in
+  //    this asset (wrong-asset destinations like mockJPY vs a USDC-backed
+  //    MMF must fall through to step 1, not fail as Auto-recall).
+  {
+    const liqBefore = await availableLiquidity(destAsset.symbol, destNet);
+    const neededUnits = destinationUnits(destAmount, liqBefore.decimals);
+    if (liqBefore.availableUnits < neededUnits) {
+      const parked = await parkedBalance(destNet, destAsset.symbol as AssetSymbol);
+      if (parked > 0n) {
+        try {
+          // Emits a TREASURY_RECALLED per position plus one payment-linked
+          // TREASURY_AUTO_RECALLED summarizing the redemption.
+          await recallForPayment({
+            networkId: destNet,
+            asset: destAsset.symbol,
+            amount: destAmount,
+            paymentId: payment.id,
+          });
+        } catch (err) {
+          // Parked but still short is not a step-0 failure — step 1 owns the
+          // insufficient-liquidity verdict. Other recall errors (chain reverts
+          // mid-redeem) still fail the payment here with nothing reserved or
+          // escrowed.
+          if (!(err instanceof TreasuryError && err.code === "INSUFFICIENT_FREE_BALANCE")) {
+            const failureReason = `Auto-recall of parked ${destAsset.symbol} on ${destNet} failed: ${
+              err instanceof Error ? err.message : String(err)
+            }`;
+            await prisma.liquidityReservation
+              .update({ where: { paymentId: payment.id }, data: { status: "RELEASED" } })
+              .catch(() => {});
+            await setStatus(payment, "FAILED", { failureReason });
+            throw new Error(failureReason);
+          }
+        }
+      }
     }
   }
 
@@ -383,13 +492,19 @@ async function runExecution(claimed: PaymentWithParties, leaseId: string): Promi
 
     if (isCrossChain) {
       // Simulated bridge: treasury releases destination-asset tokens to the
-      // recipient's wallet on the destination network.
+      // recipient's wallet on the destination network. Persist the attempt hash
+      // before awaiting the receipt so a post-mine RPC drop can be reconciled.
       const bridgeTx = await treasuryTokenTransfer(
         destNet,
         destAsset.symbol,
         recipientWallet.address as Address,
         settledUnits
       );
+      // Remember the attempt on the in-memory row *before* any further I/O so a
+      // failed DB persist still lets the catch path reconcile (T5-3). Without
+      // this, catch sees a null hash and compensates while the dest tx may mine.
+      payment = { ...payment, destinationTxHash: bridgeTx.hash };
+      await executorTestHooks.beforeDestinationTxHashPersist?.();
       payment = {
         ...payment,
         ...(await prisma.payment.update({
@@ -397,6 +512,19 @@ async function runExecution(claimed: PaymentWithParties, leaseId: string): Promi
           data: { destinationTxHash: bridgeTx.hash },
         })),
       };
+      await audit(
+        "bridge.destination_payout_submitted",
+        {
+          network: destNet,
+          asset: destAsset.symbol,
+          amount: destAmount,
+          to: recipientWallet.address,
+          txHash: bridgeTx.hash,
+        },
+        payment.id
+      );
+      await executorTestHooks.afterDestinationPayoutSubmitted?.();
+      await bridgeTx.confirm();
       await audit(
         "bridge.destination_payout",
         {
@@ -438,25 +566,27 @@ async function runExecution(claimed: PaymentWithParties, leaseId: string): Promi
   } catch (err) {
     const reason = err instanceof Error ? err.message : String(err);
 
-    // The recipient was already paid — on-chain bridge payout (destinationTxHash)
-    // and/or the simulated fiat ledger credit. Undoing now would pay twice:
-    // treasury refunds the sender while the recipient keeps the credit. The money
-    // movement is done; only bookkeeping threw, so finish the settlement forward
-    // instead of compensating. The reservation stays RESERVED here
-    // (completeSettledPayout consumes it), so this returns before the release
-    // below. Same-chain routes never set destinationTxHash — the ledger credit
-    // alone is the proof the recipient was paid. That inference is only sound
-    // because a credit exists iff this payment's recipient was paid: the unique
-    // constraint on LedgerCredit.paymentId means no duplicate or stray second
-    // credit can force this branch, so the credit's existence *is* the proof.
+    // The recipient was already paid — simulated fiat ledger credit. Undoing now
+    // would pay twice: treasury refunds the sender while the recipient keeps the
+    // credit. Same-chain routes never set destinationTxHash — the ledger credit
+    // alone is the proof the recipient was paid.
     const ledgerCredit = await prisma.ledgerCredit.findFirst({
       where: { paymentId: payment.id },
       select: { id: true },
     });
-    if (payment.destinationTxHash || ledgerCredit) {
+    if (ledgerCredit) {
       return await completeSettledPayout(payment, destAmount, reason, {
-        evidence: payment.destinationTxHash ? "destination_tx_hash" : "ledger_credit",
+        evidence: "ledger_credit",
       });
+    }
+
+    // Cross-chain: a persisted hash is evidence of an ATTEMPT, not payment.
+    // Reconcile the destination receipt before completing forward or compensating.
+    const destReconciled = await reconcileDestinationPayout(payment, destNet, destAmount, reason);
+    if (destReconciled) {
+      if (destReconciled.status === "SETTLED") return destReconciled;
+      // Unknown outcome — stay PAYOUT_PENDING; reservation stays RESERVED.
+      return destReconciled;
     }
 
     await prisma.liquidityReservation
@@ -554,11 +684,22 @@ async function completeSettledPayout(
       // why a payment settled forward instead of compensating.
       branch: "forward_complete",
       evidence,
+      // The hash the recovery was decided on. When the payout persist is what
+      // failed, this event is the FIRST durable record of the destination tx —
+      // bridge.destination_payout_submitted never ran.
+      destinationTxHash: payment.destinationTxHash,
       recoveredFrom: reason.slice(0, 200),
     },
     payment.id
   );
-  return await setStatus(payment, "SETTLED");
+  // The in-memory row can carry a payout hash the DB never received, because the
+  // persist is exactly what failed on this path. Writing it alongside the terminal
+  // status is the last chance to keep it: a SETTLED cross-chain row whose
+  // destinationTxHash is null tells reconciliation and the payment detail that no
+  // destination leg happened, when one did and the recipient holds the money.
+  // Same-chain routes never set the hash, so this is a no-op for them.
+  const carryHash = payment.destinationTxHash ? { destinationTxHash: payment.destinationTxHash } : {};
+  return await setStatus(payment, "SETTLED", carryHash);
 }
 
 interface CompensationContext {
@@ -616,6 +757,36 @@ async function compensateSender(payment: Payment, ctx: CompensationContext): Pro
 }
 
 /**
+ * Mark COMPENSATED from a *confirmed* compensation receipt. The hash is evidence
+ * of an attempt until this transition — never treat a non-null compensationTxHash
+ * alone as proof the sender was repaid (a reverted attempt would strand them).
+ */
+async function completeCompensationFromConfirmed(
+  compensating: Payment,
+  ctx: CompensationContext
+): Promise<Payment> {
+  const txHash = compensating.compensationTxHash!;
+  await audit(
+    "payment.compensation_recovered",
+    {
+      network: ctx.network,
+      asset: ctx.tokenSymbol,
+      amount: ctx.amount,
+      amountUnits: ctx.amountUnits.toString(),
+      to: ctx.sender,
+      txHash,
+      evidence: "compensation_tx_hash",
+      note: "prior compensation attempt confirmed — marking COMPENSATED without re-transfer",
+    },
+    compensating.id
+  );
+  return transitionStatus(compensating, "COMPENSATED", {
+    data: { compensationTxHash: txHash },
+    detail: { network: ctx.network, txHash, evidence: "compensation_tx_hash" },
+  });
+}
+
+/**
  * The transfer half of the saga, entered with the payment already in
  * COMPENSATION_PENDING — by the executor's catch, or by an operator repair of an
  * attempt whose transfer failed.
@@ -624,11 +795,75 @@ async function compensateSender(payment: Payment, ctx: CompensationContext): Pro
  * the sender's funds are genuinely still missing, and that is the state a repair
  * re-enters. Nothing retries automatically — compensation moves real money, so the
  * decision to send it again is an operator's.
+ *
+ * compensationTxHash is the *attempt* hash (persisted before confirm), mirroring
+ * destinationTxHash on the bridge leg. Reconcile any prior attempt before
+ * broadcasting another transfer: confirmed → COMPENSATED with no re-send;
+ * unknown → refuse; reverted/absent → a fresh transfer is correct.
  */
 async function runCompensationTransfer(compensating: Payment, ctx: CompensationContext): Promise<Payment> {
+  // Reconcile a prior attempt before any new broadcast. Unknown throws (not
+  // swallowed) so repair surfaces a 409 rather than a silent no-op failure.
+  if (compensating.compensationTxHash) {
+    const prior = await resolveCompensationOutcome(
+      ctx.network,
+      compensating.compensationTxHash as Hex
+    );
+    if (prior === "confirmed") {
+      return completeCompensationFromConfirmed(compensating, ctx);
+    }
+    if (prior === "unknown") {
+      await audit(
+        "payment.compensation_unresolved",
+        {
+          network: ctx.network,
+          txHash: compensating.compensationTxHash,
+          note: "compensation receipt unreadable — operator action required",
+        },
+        compensating.id
+      );
+      throw new ApiError(
+        "conflict",
+        "compensation outcome unresolved — cannot transfer safely"
+      );
+    }
+    // reverted or absent — fall through to a fresh transfer.
+  }
+
   try {
     await executorTestHooks.beforeCompensationTransfer?.();
-    const tx = await treasuryTokenTransfer(ctx.network, ctx.tokenSymbol, ctx.sender, ctx.amountUnits);
+    const submitted = await treasuryTokenTransfer(
+      ctx.network,
+      ctx.tokenSymbol,
+      ctx.sender,
+      ctx.amountUnits
+    );
+    // Remember the attempt on the in-memory row *before* any further I/O so a
+    // failed DB persist still lets this catch (or a later repair, once persisted
+    // best-effort below) reconcile — T5-3 mirror on the compensation leg.
+    compensating = { ...compensating, compensationTxHash: submitted.hash };
+    await executorTestHooks.beforeCompensationTxHashPersist?.();
+    compensating = {
+      ...compensating,
+      ...(await prisma.payment.update({
+        where: { id: compensating.id },
+        data: { compensationTxHash: submitted.hash },
+      })),
+    };
+    await audit(
+      "payment.compensation_submitted",
+      {
+        network: ctx.network,
+        asset: ctx.tokenSymbol,
+        amount: ctx.amount,
+        amountUnits: ctx.amountUnits.toString(),
+        to: ctx.sender,
+        txHash: submitted.hash,
+      },
+      compensating.id
+    );
+    await executorTestHooks.afterCompensationSubmitted?.();
+    await submitted.confirm();
     await audit(
       "payment.compensation_transfer",
       {
@@ -637,15 +872,41 @@ async function runCompensationTransfer(compensating: Payment, ctx: CompensationC
         amount: ctx.amount,
         amountUnits: ctx.amountUnits.toString(), // never a bigint — audit() JSON-stringifies
         to: ctx.sender,
-        txHash: tx.hash,
+        txHash: submitted.hash,
       },
       compensating.id
     );
     return await transitionStatus(compensating, "COMPENSATED", {
-      data: { compensationTxHash: tx.hash },
-      detail: { network: ctx.network, txHash: tx.hash },
+      data: { compensationTxHash: submitted.hash },
+      detail: { network: ctx.network, txHash: submitted.hash },
     });
   } catch (err) {
+    // Same-process recovery: the transfer may have mined even though confirm
+    // (or the hash persist) threw. Reconcile before giving up — but never treat
+    // unknown as repaid, and never mark COMPENSATED on a reverted attempt.
+    if (compensating.compensationTxHash) {
+      const row = await prisma.payment.findUnique({
+        where: { id: compensating.id },
+        select: { compensationTxHash: true },
+      });
+      if (!row?.compensationTxHash) {
+        // Persist was what failed — best-effort write so a later repair can see it.
+        await prisma.payment
+          .update({
+            where: { id: compensating.id },
+            data: { compensationTxHash: compensating.compensationTxHash },
+          })
+          .catch(() => {});
+      }
+      const outcome = await resolveCompensationOutcome(
+        ctx.network,
+        compensating.compensationTxHash as Hex
+      );
+      if (outcome === "confirmed") {
+        return completeCompensationFromConfirmed(compensating, ctx);
+      }
+    }
+
     await audit(
       "payment.compensation_failed",
       {
@@ -653,6 +914,9 @@ async function runCompensationTransfer(compensating: Payment, ctx: CompensationC
         asset: ctx.tokenSymbol,
         amount: ctx.amount,
         reason: err instanceof Error ? err.message : String(err),
+        ...(compensating.compensationTxHash
+          ? { txHash: compensating.compensationTxHash }
+          : {}),
       },
       compensating.id
     );
@@ -688,6 +952,11 @@ export async function stuckPayments(): Promise<StuckPayment[]> {
     where: {
       OR: [
         { status: "COMPENSATION_PENDING" },
+        // Any PAYOUT_PENDING: escrow is already released at this status, so the
+        // sender's funds are at risk whether or not destinationTxHash landed
+        // (process death between the status write and the hash persist left
+        // hash-less rows invisible — T5-4). Keep visible until resolved.
+        { status: "PAYOUT_PENDING" },
         // A FAILED payment attempted escrow iff it has a reservation row: the
         // reservation is created immediately before initiatePayment, and the
         // earlier failures (rejected quote, insufficient liquidity, failed
@@ -718,10 +987,13 @@ export async function stuckPayments(): Promise<StuckPayment[]> {
   // same as fine, so keep it. NONE (a reservation that never escrowed — the tx
   // reverted before mining) and REFUNDED (the sender already has it back, only the
   // REFUNDED transition missing) are done. COMPENSATION_PENDING is always kept —
-  // the sender is owed a transfer regardless of escrow state.
+  // the sender is owed a transfer regardless of escrow state. PAYOUT_PENDING is
+  // always kept — destination may be unresolved, or the attempt hash never
+  // persisted after the escrow released.
   return rows.filter(
     (r) =>
       r.payment.status === "COMPENSATION_PENDING" ||
+      r.payment.status === "PAYOUT_PENDING" ||
       r.escrowState === "INITIATED" ||
       r.escrowState === "SETTLED" ||
       r.escrowState === null
@@ -752,6 +1024,28 @@ export async function repairCompensation(paymentId: string): Promise<Payment> {
   // race between two operators clicking Repair at once.
   return withExecutionLease(paymentId, "COMPENSATION_PENDING", async (leaseId) => {
     const ctx = compensationContextFor(payment);
+
+    // A compensation repair must not pay the sender if the destination payout
+    // already landed — complete forward instead of double-paying treasury.
+    if (payment.destinationTxHash) {
+      const outcome = await resolveDestinationPayoutOutcome(
+        payment.destinationNetwork,
+        payment.destinationTxHash as Hex
+      );
+      if (outcome === "confirmed") {
+        throw new ApiError(
+          "conflict",
+          "destination payout already confirmed — compensation refused"
+        );
+      }
+      if (outcome === "unknown") {
+        throw new ApiError(
+          "conflict",
+          "destination payout outcome unresolved — cannot compensate safely"
+        );
+      }
+    }
+
     const escrow = executorTestHooks.escrowReadFails
       ? null
       : await onchainPaymentState(ctx.network, onchainPaymentId(payment.id)).catch(() => null);
@@ -765,4 +1059,135 @@ export async function repairCompensation(paymentId: string): Promise<Payment> {
     }
     return runCompensationTransfer({ ...payment, executionLeaseId: leaseId }, ctx);
   });
+}
+
+/**
+ * Operator re-reconcile (R1): re-read chain evidence for an unresolved payment and
+ * advance only on conclusive outcomes. Never broadcasts a transaction — confirmed
+ * destination → complete forward; reverted destination → COMPENSATION_PENDING for
+ * a later /repair; confirmed compensation → COMPENSATED; unknown → unchanged.
+ */
+export type PaymentReconcileAction =
+  | "completed_forward"
+  | "awaiting_compensation"
+  | "marked_compensated"
+  | "unchanged";
+
+export interface PaymentReconcileResult {
+  payment: Payment;
+  outcome: TransactionOutcome;
+  action: PaymentReconcileAction;
+}
+
+export async function reconcileUnresolvedPayment(
+  paymentId: string
+): Promise<PaymentReconcileResult> {
+  const payment = await prisma.payment.findUniqueOrThrow({
+    where: { id: paymentId },
+    include: { sender: { include: { wallets: true } }, recipient: { include: { wallets: true } } },
+  });
+
+  if (payment.status === "SETTLED") {
+    return { payment, outcome: "confirmed", action: "unchanged" };
+  }
+  if (payment.status === "COMPENSATED") {
+    return { payment, outcome: "confirmed", action: "unchanged" };
+  }
+
+  if (payment.status === "PAYOUT_PENDING") {
+    if (!payment.destinationTxHash) {
+      throw new ApiError("conflict", "no destination payout attempt to reconcile");
+    }
+    return withExecutionLease(paymentId, "PAYOUT_PENDING", async (leaseId) => {
+      const leased = { ...payment, executionLeaseId: leaseId };
+      const outcome = await resolveDestinationPayoutOutcome(
+        payment.destinationNetwork,
+        payment.destinationTxHash as Hex
+      );
+      if (outcome === "confirmed") {
+        const destAmount =
+          payment.destinationAmount ?? selectedRoute(payment).estimated_destination_amount;
+        const completed = await completeSettledPayout(leased, destAmount, "operator reconcile", {
+          evidence: "destination_tx_hash",
+        });
+        return { payment: completed, outcome, action: "completed_forward" as const };
+      }
+      if (outcome === "reverted" || outcome === "absent") {
+        // Enter the compensation *state* only — never transfer here. Repair is
+        // the tool that moves treasury funds once the operator chooses to.
+        await prisma.liquidityReservation
+          .update({ where: { paymentId: payment.id }, data: { status: "RELEASED" } })
+          .catch(() => {});
+        const pending = await transitionStatus(leased, "COMPENSATION_PENDING", {
+          data: {
+            failureReason: `destination payout ${outcome} — awaiting compensation`,
+          },
+          detail: {
+            network: payment.destinationNetwork,
+            txHash: payment.destinationTxHash,
+            evidence: `destination_tx_${outcome}`,
+            note: "operator reconcile — no compensation transfer sent; use repair",
+          },
+        });
+        return { payment: pending, outcome, action: "awaiting_compensation" as const };
+      }
+      await audit(
+        "payment.destination_payout_unresolved",
+        {
+          network: payment.destinationNetwork,
+          txHash: payment.destinationTxHash,
+          note: "operator reconcile — destination receipt still unreadable",
+        },
+        payment.id
+      );
+      return { payment: leased, outcome: "unknown", action: "unchanged" as const };
+    });
+  }
+
+  if (payment.status === "COMPENSATION_PENDING") {
+    if (!payment.compensationTxHash) {
+      throw new ApiError(
+        "conflict",
+        "no compensation attempt to reconcile — use repair to send a transfer"
+      );
+    }
+    return withExecutionLease(paymentId, "COMPENSATION_PENDING", async (leaseId) => {
+      const leased = { ...payment, executionLeaseId: leaseId };
+      const ctx = compensationContextFor(payment);
+      const outcome = await resolveCompensationOutcome(
+        ctx.network,
+        payment.compensationTxHash as Hex
+      );
+      if (outcome === "confirmed") {
+        const completed = await completeCompensationFromConfirmed(leased, ctx);
+        return { payment: completed, outcome, action: "marked_compensated" as const };
+      }
+      if (outcome === "unknown") {
+        await audit(
+          "payment.compensation_unresolved",
+          {
+            network: ctx.network,
+            txHash: payment.compensationTxHash,
+            note: "operator reconcile — compensation receipt still unreadable",
+          },
+          payment.id
+        );
+        return { payment: leased, outcome: "unknown", action: "unchanged" as const };
+      }
+      // reverted/absent — eligible for a fresh repair; do not broadcast here.
+      await audit(
+        "payment.compensation_attempt_not_confirmed",
+        {
+          network: ctx.network,
+          txHash: payment.compensationTxHash,
+          outcome,
+          note: "operator reconcile — prior attempt not confirmed; use repair to re-send",
+        },
+        payment.id
+      );
+      return { payment: leased, outcome, action: "unchanged" as const };
+    });
+  }
+
+  throw new ApiError("conflict", `payment cannot be reconciled from status ${payment.status}`);
 }

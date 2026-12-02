@@ -24,6 +24,11 @@ import {
 } from "viem";
 import { ERC20_ABI, MMF_ABI, SETTLEMENT_ABI } from "./abis";
 import { LIVE_NETWORK_IDS, NETWORKS, networkInfo } from "./networks";
+import {
+  resolveChainDir,
+  resolveLiveOverlayPath,
+  resolveSecretOverlayDir,
+} from "./overlay-paths.mjs";
 import { signerFor, type AccountRef, type Signer } from "./signers";
 
 export type { AccountRef, Signer };
@@ -56,13 +61,24 @@ export interface Deployments {
   accounts?: NetworkAccounts;
 }
 
-// Overridable so tests can point at an isolated fixture dir instead of chain/.
-const CHAIN_DIR = process.env.SETTLEMENTOS_CHAIN_DIR || path.join(process.cwd(), "chain");
+// Overlay dirs: single implementation in lib/overlay-paths.mjs (also used by
+// scripts/seed-demo.mjs). Read once at import — tests stub env then resetModules.
+// On Render, live-network overlays are Secret Files (private keys) — never in
+// git. Set SETTLEMENTOS_CHAIN_DIR=/etc/secrets, or rely on the secret-mount
+// fallback when the overlay is absent from CHAIN_DIR (blueprint env drift).
+const CHAIN_DIR = resolveChainDir();
+const SECRET_OVERLAY_DIR = resolveSecretOverlayDir();
 const DEPLOYMENTS_PATH = path.join(CHAIN_DIR, "deployments.json");
-const liveOverlayPath = (networkId: string) => path.join(CHAIN_DIR, `deployments.${networkId}.json`);
 
 function readJson(p: string) {
   return JSON.parse(fs.readFileSync(p, "utf8"));
+}
+
+function liveOverlayPath(networkId: string): string | null {
+  return resolveLiveOverlayPath(networkId, {
+    chainDir: CHAIN_DIR,
+    secretDir: SECRET_OVERLAY_DIR,
+  });
 }
 
 export function loadDeployments(): Deployments {
@@ -71,11 +87,14 @@ export function loadDeployments(): Deployments {
     throw new Error("deployments.json is single-network (pre-Phase-3). Re-run: npm run setup");
   }
   const overlays = LIVE_NETWORK_IDS.map(liveOverlayPath)
-    .filter((p) => fs.existsSync(p))
+    .filter((p): p is string => p != null)
     .map(readJson);
   if (!local && overlays.length === 0) {
     throw new Error(
-      "No deployments found. For local chains: start them (npm run chain, npm run chain:polygon) and run npm run setup. For a real testnet: npm run deploy:base-sepolia or deploy:polygon-amoy"
+      "No deployments found. For local chains: start them (npm run chain, npm run chain:polygon) and run npm run setup. " +
+        "For a real testnet locally: npm run deploy:base-sepolia (writes chain/deployments.<network>.json). " +
+        "On Render: upload that overlay as a Secret File named deployments.<network>.json " +
+        "(available at /etc/secrets/…) and set SETTLEMENTOS_CHAIN_DIR=/etc/secrets."
     );
   }
   return {
@@ -85,7 +104,10 @@ export function loadDeployments(): Deployments {
 }
 
 export function isChainReady(): boolean {
-  for (const p of [DEPLOYMENTS_PATH, ...LIVE_NETWORK_IDS.map(liveOverlayPath)]) {
+  const overlayPaths = LIVE_NETWORK_IDS.map(liveOverlayPath).filter(
+    (p): p is string => p != null
+  );
+  for (const p of [DEPLOYMENTS_PATH, ...overlayPaths]) {
     try {
       if (fs.existsSync(p) && readJson(p).networks) return true;
     } catch {
@@ -112,12 +134,40 @@ export function networkContracts(networkId: string): NetworkContracts {
 
 function viemChain(networkId: string) {
   const info = networkInfo(networkId);
+  const maxPriorityFeePerGas = priorityFeeFor(networkId);
   return defineChain({
     id: info.chainId,
     name: info.label,
     nativeCurrency: { name: info.nativeSymbol ?? "Ether", symbol: info.nativeSymbol ?? "ETH", decimals: 18 },
     rpcUrls: { default: { http: [info.rpcUrl] } },
+    // Omit `fees` entirely when undefined — defineChain defaults it to
+    // undefined, which is today's object. Do not pass
+    // `{ maxPriorityFeePerGas: undefined }`; that is a present fees object
+    // and is not byte-identical to an untouched chain.
+    ...(maxPriorityFeePerGas !== undefined ? { fees: { maxPriorityFeePerGas } } : {}),
   });
+}
+
+/**
+ * Write-path HTTP transport. Access service-token headers attach only for
+ * fortel2-sepolia, and only when both CF_ACCESS_* env vars are set (Render).
+ * Base Sepolia / Amoy / local loopback never receive them. Never use this
+ * for readClientFor: the replica is private-network and has no Access in front.
+ */
+function writeHttp(url: string, networkId: string) {
+  const id = process.env.CF_ACCESS_CLIENT_ID;
+  const secret = process.env.CF_ACCESS_CLIENT_SECRET;
+  if (networkId === "fortel2-sepolia" && id && secret) {
+    return http(url, {
+      fetchOptions: {
+        headers: {
+          "CF-Access-Client-Id": id,
+          "CF-Access-Client-Secret": secret,
+        },
+      },
+    });
+  }
+  return http(url);
 }
 
 const publicClients: Record<string, PublicClient> = {};
@@ -127,7 +177,7 @@ export function publicClientFor(networkId: string): PublicClient {
     const info = networkInfo(networkId);
     publicClients[networkId] = createPublicClient({
       chain: viemChain(networkId),
-      transport: http(info.rpcUrl),
+      transport: writeHttp(info.rpcUrl, networkId),
     });
   }
   return publicClients[networkId];
@@ -148,6 +198,7 @@ export function readClientFor(networkId: string): PublicClient {
   const info = networkInfo(networkId);
   if (!info.readRpcUrl) return publicClientFor(networkId);
   if (!readClients[networkId]) {
+    // Bare http() — never writeHttp(). The replica is private-network, no Access.
     readClients[networkId] = createPublicClient({
       chain: viemChain(networkId),
       transport: http(info.readRpcUrl),
@@ -162,7 +213,7 @@ export async function walletFor(networkId: string, signer: Signer) {
   const info = networkInfo(networkId);
   return createWalletClient({
     chain: viemChain(networkId),
-    transport: http(info.rpcUrl),
+    transport: writeHttp(info.rpcUrl, networkId),
     account: await signer.account(),
   });
 }
@@ -241,16 +292,110 @@ export async function tokenBalance(
   });
 }
 
+/**
+ * Native gas-token balance. Same client selection and error handling as
+ * `tokenBalance` — throws on RPC failure; callers degrade per network.
+ * `viaReadRpc: true` is the display-path opt (admin wallets, balances).
+ */
+export async function nativeBalance(
+  networkId: string,
+  address: `0x${string}`,
+  opts: { viaReadRpc?: boolean } = {}
+): Promise<bigint> {
+  const client = opts.viaReadRpc ? readClientFor(networkId) : publicClientFor(networkId);
+  return client.getBalance({ address });
+}
+
 export interface TxResult {
   hash: Hex;
   blockNumber: bigint;
   gasUsed: bigint;
 }
 
+/** A tx hash returned by writeContract before its receipt is awaited. */
+export interface SubmittedTx {
+  hash: Hex;
+  confirm(): Promise<TxResult>;
+}
+
+/** Ground truth for a submitted tx hash on a network — read before undoing a payout. */
+export type TransactionOutcome = "confirmed" | "reverted" | "absent" | "unknown";
+
 async function confirm(networkId: string, hash: Hex): Promise<TxResult> {
   const receipt = await publicClientFor(networkId).waitForTransactionReceipt({ hash });
   if (receipt.status !== "success") throw new Error(`Transaction ${hash} reverted on ${networkId}`);
   return { hash, blockNumber: receipt.blockNumber, gasUsed: receipt.gasUsed };
+}
+
+/**
+ * What a chain says about a submitted tx hash — the ground truth both money-path
+ * legs reconcile against before undoing anything. Callers must not treat
+ * "unknown" as "did not happen" and act on it.
+ *
+ * "absent" is deliberately near-unreachable from a live chain: viem's
+ * getTransactionReceipt THROWS TransactionReceiptNotFoundError on a missing
+ * receipt, and one read cannot distinguish "dropped forever" from "still in
+ * the mempool" — so a missing receipt maps to "unknown" (operator decides),
+ * never "absent".
+ *
+ * **Do NOT "fix" this by catching NotFound → "absent".** Two separate call sites
+ * treat "absent" as proof a transfer will never land, and each one pays twice if
+ * that proof is wrong about a tx that is merely pending:
+ *   1. the destination leg (`reconcileDestinationPayout`, lib/executor) —
+ *      compensates the sender while the recipient's payout is still in flight;
+ *   2. the compensation leg (`runCompensationTransfer`'s prior-attempt check) —
+ *      broadcasts a second make-good while the first is still in the mempool.
+ * Both are treasury double-pays, and both are invisible until someone reconciles
+ * balances by hand. R1 (`reconcileUnresolvedPayment`) also branches on "absent",
+ * but only to change *state*, never to move money — /repair still gates the funds.
+ *
+ * "absent" stays in the union for the test hooks
+ * (executorTestHooks.destinationPayoutOutcome / .compensationPayoutOutcome) and
+ * for any future evidence source that can actually prove a tx will never mine —
+ * a nonce check, a finalized-block scan, or an operator's attestation.
+ */
+export async function transactionOutcome(
+  networkId: string,
+  hash: Hex
+): Promise<TransactionOutcome> {
+  try {
+    const receipt = await publicClientFor(networkId).getTransactionReceipt({ hash });
+    if (!receipt) return "absent";
+    return receipt.status === "success" ? "confirmed" : "reverted";
+  } catch {
+    return "unknown";
+  }
+}
+
+/** Public testnets use load-balanced RPCs where replica lag is real; ForteL2 and local chains do not. */
+export function replicaLagRetries(networkId: string): number {
+  if (networkId.startsWith("fortel2-")) return 0;
+  if (networkInfo(networkId).live) return 4;
+  return 0;
+}
+
+/**
+ * EIP-1559 priority tip for a network, or `undefined` to leave viem's
+ * `estimateFeesPerGas` (node `eth_maxPriorityFeePerGas`) alone.
+ *
+ * ForteL2 has no fee market — single writer, near-empty blocks — so the node's
+ * suggested ~0.001 gwei tip is 80%+ of what we pay, and quoting that cost to a
+ * counterparty quotes our own tip back to ourselves. 1 wei is the near-zero
+ * value: viem 2.54.6 honours `0n` (`??` / `typeof !== 'undefined'` in
+ * `estimateMaxPriorityFeePerGas`), but `1n` also survives a `||` fallback if
+ * one ever appears. Compared to a 0.001 gwei node tip, 1 wei is invisible in
+ * any cost quote.
+ *
+ * Every other network — especially Polygon Amoy, which enforces a ~30 gwei
+ * floor — returns `undefined` so pricing stays byte-identical to today. A
+ * near-zero tip there would sit unmined rather than error.
+ *
+ * Pure function of `networkId`. No env reads: clients are memoized at first
+ * use, so an env-dependent fee would freeze and be untestable.
+ */
+export function priorityFeeFor(networkId: string): bigint | undefined {
+  if (networkId.startsWith("fortel2-")) return 1n;
+  return undefined;
 }
 
 /**
@@ -292,6 +437,7 @@ export async function operatorWrite(
   // initiatePayment needs the sender's allowance (approved one tx earlier — a
   // replica that hasn't seen that block yet estimates against a zero allowance).
   const dependsOnEscrowRow = functionName !== "initiatePayment";
+  const retries = replicaLagRetries(networkId);
   const hash = await retryOnReplicaLag(
     () =>
       wallet.writeContract({
@@ -302,7 +448,8 @@ export async function operatorWrite(
         args: args as any,
       }),
     (message) =>
-      dependsOnEscrowRow ? message.includes("not initiated") : message.includes("insufficient allowance")
+      dependsOnEscrowRow ? message.includes("not initiated") : message.includes("insufficient allowance"),
+    { retries, delayMs: retries > 0 ? 2000 : 0 }
   );
   return confirm(networkId, hash);
 }
@@ -422,7 +569,7 @@ export async function treasuryTokenTransfer(
   tokenSymbol: string,
   to: Address,
   amount: bigint
-): Promise<TxResult> {
+): Promise<SubmittedTx> {
   const dep = loadDeployments();
   const token = dep.networks[networkId].contracts.tokens[tokenSymbol];
   if (!token) throw new Error(`Token ${tokenSymbol} not deployed on ${networkId}`);
@@ -434,7 +581,7 @@ export async function treasuryTokenTransfer(
     functionName: "transfer",
     args: [to, amount],
   });
-  return confirm(networkId, hash);
+  return { hash, confirm: () => confirm(networkId, hash) };
 }
 
 export { NETWORKS };

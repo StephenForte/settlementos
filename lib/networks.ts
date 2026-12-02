@@ -63,9 +63,10 @@ export const NETWORKS: Record<string, NetworkInfo> = {
   },
   // ForteL2 (OP Stack, Sepolia L1) — the long-term home settlement rail, run
   // outside this repo. `live: true` because it is a real external chain even
-  // though the sequencer RPC is usually loopback to the operator's Mac. No
-  // block explorer yet, so tx links stay null (raw hashes only). Defaults from
-  // ForteL2 deployments/rail-interface.json.
+  // though the sequencer RPC is usually loopback to the operator's Mac. Do
+  // not set explorerUrl (address routes would silently land on Base Sepolia);
+  // tx links come from explorerTxUrl (default explorer, env override).
+  // Defaults from ForteL2 deployments/rail-interface.json.
   "fortel2-sepolia": {
     id: "fortel2-sepolia",
     label: "ForteL2 Sepolia",
@@ -99,9 +100,98 @@ export function networkInfo(id: string): NetworkInfo {
   return n;
 }
 
-export function explorerTxUrl(networkId: string, txHash?: string | null): string | null {
+/** Purpose-built explorer. Tx-only — never assign this to explorerUrl. */
+export const DEFAULT_FORTEL2_EXPLORER_URL = "https://settlementos-explorer-ihgo.onrender.com";
+
+/**
+ * L2 genesis of the 2026-08-22 ForteL2 re-genesis, from the post-wipe
+ * rollup.json (`genesis.l2_time` = 1787433288). Chain 852 was wiped and
+ * redeployed, so every transaction recorded against fortel2-sepolia before
+ * this instant is on a chain that no longer exists: the hash resolves nowhere
+ * and an explorer lookup 404s. The payment records themselves stay — they are
+ * accurate history, and 120 of 146 audit-chain events hang off them — but they
+ * must not render as clickable links, because a dead link reads as a broken
+ * explorer rather than as a wiped chain. List and dashboard reads also hide
+ * them (`excludeSupersededByRegenesisWhere`); a direct id lookup and the
+ * audit log still surface the row.
+ */
+export const FORTEL2_SEPOLIA_REGENESIS_AT = new Date("2026-08-22T21:14:48Z");
+
+/** True when a fortel2-sepolia tx predates the re-genesis and is unresolvable. */
+export function isSupersededByRegenesis(
+  networkId: string,
+  occurredAt?: Date | string | null,
+): boolean {
+  if (networkId !== "fortel2-sepolia" || !occurredAt) return false;
+  const t = occurredAt instanceof Date ? occurredAt : new Date(occurredAt);
+  if (Number.isNaN(t.getTime())) return false;
+  return t < FORTEL2_SEPOLIA_REGENESIS_AT;
+}
+
+/**
+ * True when the source-chain tx predates the wipe. Escrow state and
+ * compensation both live on the source, so a live source with a wiped
+ * ForteL2 destination is still repairable — do not hide it from stuck views.
+ */
+export function isSourceSupersededByRegenesis(payment: {
+  sourceNetwork: string;
+  createdAt?: Date | string | null;
+}): boolean {
+  return isSupersededByRegenesis(payment.sourceNetwork, payment.createdAt);
+}
+
+/** True when either leg of a payment landed on the wiped ForteL2 chain. */
+export function isPaymentSupersededByRegenesis(payment: {
+  sourceNetwork: string;
+  destinationNetwork?: string | null;
+  createdAt?: Date | string | null;
+}): boolean {
+  return (
+    isSourceSupersededByRegenesis(payment) ||
+    (!!payment.destinationNetwork &&
+      isSupersededByRegenesis(payment.destinationNetwork, payment.createdAt))
+  );
+}
+
+/**
+ * Prisma `where` that drops pre-re-genesis ForteL2 payments from collection
+ * reads. Compose with tenant scope via `AND` — never replace the scope, or a
+ * tenant filter would disappear. Detail-by-id and the audit chain stay unfiltered.
+ */
+export function excludeSupersededByRegenesisWhere() {
+  return {
+    NOT: {
+      AND: [
+        { createdAt: { lt: FORTEL2_SEPOLIA_REGENESIS_AT } },
+        {
+          OR: [{ sourceNetwork: "fortel2-sepolia" }, { destinationNetwork: "fortel2-sepolia" }],
+        },
+      ],
+    },
+  };
+}
+
+export function explorerTxUrl(
+  networkId: string,
+  txHash?: string | null,
+  occurredAt?: Date | string | null,
+): string | null {
+  if (!txHash) return null;
+  // Pre-re-genesis fortel2-sepolia hashes resolve nowhere. Returning null makes
+  // Hash render plain text instead of a link that 404s.
+  if (isSupersededByRegenesis(networkId, occurredAt)) return null;
+  // The purpose-built app uses `/{networkId}/tx/{hash}`, so it cannot share
+  // explorerUrl (that field also feeds explorerAddressUrl and the published
+  // networks API — a ForteL2 address link would silently land on Base Sepolia).
+  if (networkId === "fortel2-sepolia") {
+    const raw = process.env.NEXT_PUBLIC_FORTEL2_EXPLORER_URL;
+    // Empty string is an explicit off-switch (tests pin it). Unset → default.
+    if (raw === "") return null;
+    const base = (raw ?? DEFAULT_FORTEL2_EXPLORER_URL).replace(/\/+$/, "");
+    return `${base}/fortel2-sepolia/tx/${txHash}`;
+  }
   const n = NETWORKS[networkId];
-  if (!n?.explorerUrl || !txHash) return null;
+  if (!n?.explorerUrl) return null;
   return `${n.explorerUrl}/tx/${txHash}`;
 }
 
@@ -109,4 +199,17 @@ export function explorerAddressUrl(networkId: string, address?: string | null): 
   const n = NETWORKS[networkId];
   if (!n?.explorerUrl || !address) return null;
   return `${n.explorerUrl}/address/${address}`;
+}
+
+/**
+ * Dashboard subtitle naming the rails that actually have deployments.
+ * Pass registry labels for deployed network ids (empty → honest "none").
+ * Pure so a host with only Base Sepolia cannot keep shipping a "local EVM"
+ * string that was true in one environment and false in the next.
+ */
+export function settlementRailCaption(labels: readonly string[]): string {
+  if (labels.length === 0) {
+    return "Cross-border B2B stablecoin settlement · no deployed rails";
+  }
+  return `Cross-border B2B stablecoin settlement · ${labels.join(", ")}`;
 }

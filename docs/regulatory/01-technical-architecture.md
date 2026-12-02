@@ -1,10 +1,31 @@
 # SettlementOS — Technical Architecture
 
+> **STATUS: FROZEN TEMPLATE (2026-08-10).**  
+> This memo is an **unreviewed draft**, frozen on this date. It is **illustrative
+> scaffolding** for a bank or licensed partner evaluating SettlementOS — not legal,
+> regulatory, or compliance advice, and not authoritative for any jurisdiction.  
+> An adopter is expected to **replace** this document with their own. Substitution
+> points use `[[ADOPTER: …]]` (see [README.md](README.md)).
+>
+> **Amendment 2026-08-14.** §10 extended with an independent verification of
+> the calldata claim — the Sepolia batch-inbox and batcher addresses, the
+> transaction type actually observed, and what the property does and does not
+> let a reader do. Nothing else in this memo changes.
+>
+> **Amendment 2026-08-13.** §10 added. ForteL2 confirmed (2026-08-13) that it
+> posts L2 batches to Ethereum L1 as calldata, not blobs, so ForteL2 history is
+> permanently re-derivable from L1. The 2026-08-10 freeze, the not-advice
+> framing, the `[[ADOPTER: …]]` convention, and the instruction to replace this
+> document are unchanged.
+
 **Audience:** technical reviewers at prospective payment partners, banks, and
 fintechs; the technical annex to the regulator demo deck.
 **Status of the system:** testnet-only proof of concept. Mock assets, simulated
 FX and payout, no real customer funds. Every claim below is grounded in the
 running code ([AGENTS.md](../../AGENTS.md) is the engineering guide).
+**Adopter context:** [[ADOPTER: deploying legal entity / programme name]];
+networks and environments in your pack —
+[[ADOPTER: production / pilot network set (replace Base Sepolia, Polygon Amoy, locals)]].
 
 ---
 
@@ -32,8 +53,9 @@ Three tiers, each with a hard boundary:
   compliance checks, liquidity reservations, treasury positions, and the
   append-only audit log.
 - **Chain adapter** — a viem-based adapter to EVM networks: two local chains for
-  development plus real public testnets (Base Sepolia, Polygon Amoy). Contract
-  addresses and account roles are loaded per network.
+  development plus real public testnets
+  ([[ADOPTER: live testnet / mainnet targets — draft cites Base Sepolia, Polygon Amoy]]).
+  Contract addresses and account roles are loaded per network.
 
 Chain, key-custody, treasury, and executor modules are marked `server-only`: a
 client bundle that reaches them fails the build, so deployment records and key
@@ -174,3 +196,68 @@ API.
 These are the honest edges of the POC. Track A made the *architecture* operable;
 closing these is the work between POC and a licensed, real-money pilot (see the
 pilot options memo).
+
+## 10. ForteL2 data availability (rail property)
+
+On 2026-08-13 ForteL2 confirmed they post L2 batch data to Ethereum L1 as
+**calldata**, not as EIP-4844 blob data. Blob data is pruned from L1 after
+roughly 18 days; calldata is not. ForteL2 history is therefore **permanently
+re-derivable from L1**: a counterparty can independently reconstruct that rail's
+settlement history from first principles at any future date.
+
+This is a property of ForteL2's L1 data-availability path. It is not a claim
+about Base Sepolia, about SettlementOS's Postgres database, or about the
+hash-chained audit log in this repository.
+
+### Verified independently (2026-08-14)
+
+The calldata property above was ForteL2's statement. It was checked against
+Sepolia rather than accepted on report.
+
+**Method.** `batcherHash()` and `batchInbox()` were read from the ForteL2
+`SystemConfigProxy` on Sepolia (`0x8416cd475d75b558899d83f4cf0ffeb85d7bc361`),
+and the batcher's recent transactions were then listed.
+
+>
+> **Addendum, 2026-08-22.** ForteL2 performed a planned coordinated re-genesis of
+> chain 852 on this date. The verification recorded in this section stands as an
+> accurate record of what was observed on 2026-08-14, but it is **no longer
+> independently reproducible as written**: the `SystemConfigProxy` cited above was
+> replaced, and its successor is `0x7c799f23a427328831be0a8206a525a9bc886bde`.
+> The batcher EOA and the batch inbox below are unchanged — both survive a
+> re-genesis — so the batcher nonce remains a monotonic and still-valid figure.
+> A reader re-performing this check should read the current address from ForteL2's
+> `deployments/rail-interface.json` (v7 or later).
+
+- **Batch inbox:** `0x007238ac625E3e5369739fA5b9CDbf61320B237c`
+- **Batcher EOA:** `0x3d54fd6353cd66d143fb94d178c9eeb1ae98a31d` — nonce **6,671**
+  when checked, i.e. that many batch transactions posted to L1 to date.
+
+The four most recent batches, all sent to the batch inbox:
+
+| L1 block | Timestamp (UTC) | Tx type | Calldata |
+|---|---|---|---|
+| 11490445 | 2026-08-14 23:40:00 | 2 | 623 bytes |
+| 11490419 | 2026-08-14 23:34:00 | 2 | 103 bytes |
+| 11490393 | 2026-08-14 23:28:48 | 2 | 115 bytes |
+| 11490368 | 2026-08-14 23:23:36 | 2 | 111 bytes |
+
+**Type 2 is EIP-1559 — plain calldata.** A blob-carrying batch would be type 3
+(EIP-4844) and would fall under the ~18-day pruning window. None of these do.
+Cadence was roughly one batch every five to six minutes, and the calldata sizes
+are span-batch compression at work: a whole five-minute window of L2 activity in
+a few hundred bytes.
+
+**What this establishes, and what it does not.** It establishes that batches are
+posted as calldata and therefore persist in L1 history for as long as Ethereum
+does. It does **not** make an individual L2 transaction hash findable on L1: a
+batch is compressed and holds every L2 transaction in its window, so a given
+settlement is present as bytes, not as a searchable hash. Recovering one means
+deriving the L2 chain from the posted batches. The property is archival, not a
+lookup path — day-to-day verification reads the L2 directly.
+
+**Operational dependency.** Batch posting costs the batcher L1 gas. Its balance
+was ~0.90 ETH when checked; if it empties, batch posting stops and L1 receives
+no further history, though everything already posted remains re-derivable. That
+is a ForteL2 operational concern rather than a SettlementOS one, but it bounds
+the durability claim above.

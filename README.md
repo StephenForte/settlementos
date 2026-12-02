@@ -6,14 +6,14 @@ Most general-purpose chains optimize for everything: NFTs, meme coins, web3 soci
 
 ## Current state
 
-This is the experimentation phase. The system is deployed to two testnets — **Base Sepolia** and **Polygon Amoy** — deliberately, to prove that the settlement layer can connect to multiple chains rather than marrying one. A purpose-built [independent explorer](https://github.com/StephenForte/settlementos-explorer) shows only what a payments system needs: transfers, settlement state, and nothing Etherscan-shaped.
+This is the experimentation phase. The system is deployed to **Base Sepolia**, **Polygon Amoy**, and [ForteL2](https://github.com/StephenForte/ForteL2) Sepolia — deliberately multi-chain, to prove the settlement layer can connect to several rails rather than marrying one. A purpose-built [independent explorer](https://github.com/StephenForte/settlementos-explorer) shows only what a payments system needs: transfers, settlement state, and nothing Etherscan-shaped.
 
-The long-term destination is [ForteL2](https://github.com/StephenForte/ForteL2), a personal OP Stack L2 being built in parallel — SettlementOS as the application layer, ForteL2 as the settlement infrastructure underneath it. Together they're a full-stack test of the payments-only thesis.
+ForteL2 is the long-term home rail: SettlementOS as the application layer, ForteL2 as the settlement infrastructure underneath it. Together they're a full-stack test of the payments-only thesis.
 
 ## Roadmap (directional)
 
-1. **Now:** multi-chain deployment and settlement mechanics on testnets (Base Sepolia, Polygon Amoy, and [ForteL2](https://github.com/StephenForte/ForteL2) Sepolia — the first payment settled on the home rail 2026-07-24)
-2. **Next:** deepen the ForteL2 rail (treasury parking, simulated bridge legs, replica reads) as it hardens toward public operation
+1. **Now:** multi-chain deployment and settlement mechanics on testnets (Base Sepolia, Polygon Amoy, and [ForteL2](https://github.com/StephenForte/ForteL2) Sepolia — first settle 2026-07-24; TokenizedMMF park/recall wiring shipped 2026-08-03)
+2. **Next:** explorer/replica polish as the rail hardens toward public operation (live ForteL2 sequencer park→accrue→recall and cross-chain bridge legs both landed 2026-08-07)
 3. **Eventually:** a true settlement platform for cross-border transactions — acknowledged to be far away; everything before that point is learning in public
 
 ## Why
@@ -40,7 +40,7 @@ overnight in a tokenized money-market fund and recalled T+0 when a payment needs
 |---|---|
 | Frontend + API | Next.js (App Router) + Tailwind, REST route handlers |
 | Database | SQLite via Prisma (entities, payments, compliance checks, audit log + signed checkpoints, liquidity reservations, treasury positions, ledger credits, API keys, idempotency records) |
-| Chains | Two local Hardhat nodes: `base-local` (31337, simulates Base Sepolia) and `polygon-local` (31338, simulates Polygon Amoy), plus real `base-sepolia` (84532) and `polygon-amoy` (80002) with public explorer links — see [Real public testnets](#real-public-testnets-base-sepolia--polygon-amoy) |
+| Chains | Two local Hardhat nodes: `base-local` (31337, simulates Base Sepolia) and `polygon-local` (31338, simulates Polygon Amoy), plus real `base-sepolia` (84532), `polygon-amoy` (80002), and `fortel2-sepolia` (852) — see [Real public testnets](#real-public-testnets-base-sepolia--polygon-amoy) and [ForteL2](#fortel2) |
 | Contracts | Solidity 0.8.24 — `MockERC20` (mockUSDC/mockJPY/mockSGD), `PaymentSettlement` escrow, `TokenizedMMF` (operator-gated share fund for parked treasury liquidity) |
 | Chain client | viem, via a network-registry chain adapter ([lib/chain.ts](lib/chain.ts), [lib/networks.ts](lib/networks.ts)) with a pluggable signer/custody seam ([lib/signers.ts](lib/signers.ts)) |
 | Bridge | Simulated: source-chain escrow + FX, then treasury pays out destination-asset tokens to the recipient wallet on the destination chain (real ERC-20 tx on chain 2) |
@@ -282,10 +282,13 @@ Setup (per network):
      than Base Sepolia — the deploy script's dust targets account for this.
 3. **Deploy** — `npm run deploy:base-sepolia` or `npm run deploy:polygon-amoy`
    (both call `scripts/deploy-testnet.mjs`). The script deploys the tokens +
-   `PaymentSettlement`, generates local treasury/entity wallets (funding each with
-   dust gas for approvals), mints demo balances, registers the wallets in the DB,
-   and writes `chain/deployments.<network>.json` (gitignored — it holds the
-   generated dust-wallet keys; the funded deployer key stays in `.env` only).
+   `PaymentSettlement` + `TokenizedMMF` (yield buffer + treasury approval),
+   generates local treasury/entity wallets (funding each with dust gas —
+   entities approve the exact payment amount at execute time), mints demo
+   balances, registers the wallets in the DB, and writes
+   `chain/deployments.<network>.json` (gitignored — it holds the generated
+   dust-wallet keys; the funded deployer key stays in `.env` only). Overlays
+   from before F4 omit the fund; re-run the deploy to provision it.
    Re-runs reuse the generated wallets.
 
 Then `npm run dev` and pick **Base Sepolia** or **Polygon Amoy** as source and/or
@@ -298,34 +301,66 @@ wallet). Local chains and the real testnets coexist: `npm run setup` re-register
 the testnet entity wallets after every DB reset, and cross-chain routes can
 bridge between any pair (simulated bridge, real transactions on both networks).
 
-## ForteL2 (in progress)
+## ForteL2
 
 [ForteL2](https://github.com/StephenForte/ForteL2) — the OP Stack L2 that is the
 long-term home settlement rail — is in the network registry as `fortel2-sepolia`
 (chain ID 852, Sepolia-backed), plus an optional offline `fortel2-local` (901).
-The chain is operated **outside this repo**: the sequencer runs on the
-operator's Mac (so the write RPC is usually loopback), with an optional Render
-read replica. Canonical chain facts (chain IDs, RPCs, bridge addresses, reset
-policy) live in ForteL2's `deployments/rail-interface.json`.
+The chain is operated **outside this repo** on the operator's Mac — a personal,
+best-effort L2 with **no uptime SLA**. Base Sepolia and Polygon Amoy are public
+testnets run by real operators; ForteL2 is one person's stack. A demo against
+852 only works while that sequencer is up. On Render Oregon, an optional read
+replica at `http://fortel2-replica:10000` (Private Service `fortel2-replica`,
+same private network as this app) backs balance/display reads only — it is
+read-only (~3 min lag vs the sequencer from L1 batching; settle-and-confirm
+against the replica looks like failed txs), not a substitute for the sequencer,
+and has OOM'd on catch-up on small instances (see
+[`tasks/fortel2-l2-prereqs.md`](tasks/fortel2-l2-prereqs.md) §5). There is no
+public read URL yet; `rail-interface.json` `replica.readRpcUrl` stays null.
+On Render, writes go to `https://fortel2-write.ente.ltd` (Cloudflare Access,
+proven 2026-08-12, ForteL2 D-0035). Canonical chain facts (chain IDs, RPCs,
+bridge addresses, reset policy) live in
+ForteL2's `deployments/rail-interface.json`.
+
+On 2026-08-13 ForteL2 switched to **span batches** (~12x L1 cost reduction).
+SettlementOS observes no change: same finality, same API. A different L1
+batching pattern is this switch, not an anomaly.
 
 ```bash
-# Write/sequencer RPC (default: the Mac sequencer loopback)
-FORTEL2_SEPOLIA_RPC_URL=http://127.0.0.1:9545
-# Optional read-only replica RPC (Render). Balance/display reads only — writes
-# and tx confirmation always use the sequencer RPC above.
-FORTEL2_SEPOLIA_READ_RPC_URL=
+# Write RPC. Local default: Mac sequencer loopback. On Render: Cloudflare
+# Access hostname. Never VITE_*; never commit the service token.
+FORTEL2_SEPOLIA_RPC_URL=https://fortel2-write.ente.ltd
+# Access service token for the write hostname (Render only). Both required
+# to attach CF-Access-Client-Id / CF-Access-Client-Secret on fortel2-sepolia
+# write clients only (Base Sepolia / Amoy never receive them); either
+# missing → no headers (local loopback still works).
+CF_ACCESS_CLIENT_ID=
+CF_ACCESS_CLIENT_SECRET=
+# Optional read-only replica (Render Oregon private network only). Balance/
+# display reads only — writes and confirm() always use the write RPC above.
+# Never point this at ente.ltd (the replica has no Access). ~3 min lag;
+# unset locally unless you tunnel to the replica.
+FORTEL2_SEPOLIA_READ_RPC_URL=http://fortel2-replica:10000
 # Optional offline ForteL2 devnet (resets freely; experiments only)
 FORTEL2_LOCAL_RPC_URL=http://127.0.0.1:9545
 ```
 
-**Live as a settlement rail** (phases F1–F3 of
+**Live as a settlement + treasury rail** (phases F1–F5 of
 [tasks/prd-fortel2-integration.md](tasks/prd-fortel2-integration.md)):
-SettlementOS contracts are deployed on chain 852 and the ACME → Tokyo
-USD→JPY demo settles there end to end. The division of labor is deliberate:
-**SettlementOS is the payments product; ForteL2 is the rail.** SettlementOS
-deploys its own escrow/token contracts onto ForteL2 exactly as it does onto
-Base Sepolia — no ForteL2-side primitives are duplicated here, and nothing in
-this repo runs the chain (sequencer, batcher, bridge, and L1 contracts are
+SettlementOS contracts — `MockERC20`s, `PaymentSettlement`, and
+`TokenizedMMF` — deploy onto chain 852 the same way they do onto Base Sepolia
+/ Amoy. The ACME → Tokyo USD→JPY demo settled there end to end (2026-07-24),
+and F4 (2026-08-03) wired overnight liquidity parking: `deploy-testnet.mjs`
+provisions the fund + 50k mockUSDC yield buffer + treasury approval, and
+`lib/treasury` resolves it via `mmfAddress()` like any other network. A
+park→accrue→recall cycle was verified against a local chainId-852 node;
+and a live park→accrue→recall ran against the real 852 sequencer on
+2026-08-07 (50,000 mockUSDC out, 50004.79452 back, escrow untouched — see
+`tasks/runbooks/fortel2-live-session-2026-08-07.md`). Cross-chain legs with
+ForteL2 on either side also settle live with dual tx hashes. The division of
+labor is deliberate: **SettlementOS is the payments product; ForteL2 is the
+rail.** No ForteL2-side primitives are duplicated here, and nothing in this
+repo runs the chain (sequencer, batcher, bridge, and L1 contracts are
 ForteL2's; see ForteL2's `tasks/coordination-settlementos.md` and
 `tasks/prd-money-rail.md` for infra questions).
 
@@ -337,16 +372,27 @@ cast chain-id --rpc-url http://127.0.0.1:9545
 # 2. Fund the deployer on L2 (no faucet): send ETH on Sepolia L1 to the
 #    OptimismPortalProxy (address in ForteL2 deployments/rail-interface.json);
 #    the same amount mints to the deployer on 852. ~0.05 ETH is ample.
-# 3. Deploy contracts + dust-fund wallets, then register entities
+# 3. Deploy contracts (escrow + tokens + TokenizedMMF) + dust-fund wallets,
+#    then register entities
 npm run deploy:fortel2-sepolia
 npm run setup
 ```
 
 The deploy writes `chain/deployments.fortel2-sepolia.json` (gitignored — holds
-generated dust-wallet keys) and is idempotent: re-runs reuse existing wallets
-and top up dust only when below target. ForteL2 has no block explorer yet, so
-payments there show raw tx hashes without links; verify with
-`cast receipt <hash> --rpc-url http://127.0.0.1:9545`. The Sepolia deployment
+generated dust-wallet keys) and re-runs are mode-aware, auto-detected from that
+overlay: a pre-MMF overlay (escrow + tokens, no fund) gets an **MMF add-on**
+run — `TokenizedMMF` + its 50k mockUSDC yield buffer + the treasury approval
+merged in without redeploying escrow or tokens — and an overlay that already
+carries the fund makes the re-run a no-op. Dry-run any live deploy first with
+`node --env-file=.env scripts/deploy-testnet.mjs fortel2-sepolia
+--preflight-only`, which validates the RPC, chain id, and deployer balance and
+prints the detected mode without sending a transaction. Older overlays that
+predate the MMF still settle — `mmfAddress()` returns `undefined` and the
+Liquidity page degrades to "no fund". ForteL2 tx hashes link to the
+[purpose-built explorer](https://settlementos-explorer-ihgo.onrender.com)
+(`/{networkId}/tx/{hash}`); the explorer reads the public replica at
+`https://fortel2-replica-rpc.onrender.com`. `cast receipt <hash> --rpc-url
+http://127.0.0.1:9545` still works on the sequencer host. The Sepolia deployment
 is pinned through ForteL2's learning Phase 6 — a Phase 7 re-genesis requires a
 coordinated redeploy of the SettlementOS contracts.
 
@@ -356,7 +402,8 @@ coordinated redeploy of the SettlementOS contracts.
 - [DEMO.md](DEMO.md) — demo run-of-show
 - [PRD.md](PRD.md) — product requirements + phase roadmap (canonical)
 - [docs/regulatory/](docs/regulatory/) — regulatory design, legal classification,
-  partner integration, corridor strategy, and pilot memos (drafts)
+  partner integration, corridor strategy, and pilot memos (frozen templates).
+  Signed-in readers can browse them in-app at `/docs/regulatory`
 - [settlementos-explorer](https://github.com/StephenForte/settlementos-explorer) —
   the purpose-built payments explorer
 - [ForteL2](https://github.com/StephenForte/ForteL2) — the OP Stack L2 this

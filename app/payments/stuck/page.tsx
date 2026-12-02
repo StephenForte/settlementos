@@ -1,6 +1,6 @@
 import Link from "next/link";
 import { formatAmount } from "@/lib/assets";
-import { explorerTxUrl } from "@/lib/networks";
+import { explorerTxUrl, isSourceSupersededByRegenesis, isSupersededByRegenesis } from "@/lib/networks";
 import { stuckPayments } from "@/lib/executor";
 import { currentPrincipal } from "@/lib/session";
 import { Card } from "@/components/ui";
@@ -16,9 +16,9 @@ export default async function StuckPaymentsPage() {
   if (principal?.role !== "OPERATOR") {
     return (
       <Card title="Needs Attention">
-        <p className="text-sm text-slate-400">
+        <p className="text-sm text-body">
           Operator access required.{" "}
-          <Link href="/login" className="text-emerald-400 hover:underline">
+          <Link href="/login" className="text-primary hover:underline">
             Sign in
           </Link>{" "}
           with an operator key to view stuck payments.
@@ -29,7 +29,11 @@ export default async function StuckPaymentsPage() {
 
   // Degrades on its own per payment (escrowState: null), but a chain that is not
   // deployed at all throws — an empty list beats a 500 on the repair view.
-  const stuck = await stuckPayments().catch(() => []);
+  // Hide only a wiped *source* — escrow and compensation live there. A live
+  // source with a wiped ForteL2 destination is still repairable.
+  const stuck = (await stuckPayments().catch(() => [])).filter(
+    (s) => !isSourceSupersededByRegenesis(s.payment),
+  );
   const payments: StuckPaymentView[] = stuck.map(({ payment, escrowState }) => ({
     id: payment.id,
     status: payment.status,
@@ -41,15 +45,18 @@ export default async function StuckPaymentsPage() {
     escrowState,
     failureReason: payment.failureReason,
     settleTxHash: payment.settleTxHash,
-    settleTxUrl: explorerTxUrl(payment.sourceNetwork, payment.settleTxHash),
+    settleTxUrl: explorerTxUrl(payment.sourceNetwork, payment.settleTxHash, payment.createdAt),
+    settleTxNote: isSupersededByRegenesis(payment.sourceNetwork, payment.createdAt)
+      ? "chain re-genesised"
+      : null,
     createdAt: payment.createdAt.toISOString(),
   }));
 
   return (
     <div className="space-y-6">
       <header>
-        <h1 className="text-2xl font-semibold text-white">Needs Attention</h1>
-        <p className="mt-1 text-sm text-slate-400">
+        <h1 className="text-2xl font-semibold text-ink">Needs Attention</h1>
+        <p className="mt-1 text-sm text-body">
           Payments whose funds are neither delivered nor returned — a compensation transfer that
           failed, or an escrow that was never resolved on-chain. Escrow state is read live from the
           source network.
@@ -58,7 +65,7 @@ export default async function StuckPaymentsPage() {
       <Card>
         <RepairList payments={payments} />
       </Card>
-      <Link href="/payments" className="text-sm text-slate-400 underline-offset-4 hover:text-white hover:underline">
+      <Link href="/payments" className="text-sm text-body underline-offset-4 hover:text-ink hover:underline">
         ← All payments
       </Link>
     </div>

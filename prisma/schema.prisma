@@ -3,7 +3,7 @@ generator client {
 }
 
 datasource db {
-  provider = "sqlite"
+  provider = "postgresql"
   url      = env("DATABASE_URL")
 }
 
@@ -54,6 +54,9 @@ model Wallet {
   entity Entity @relation(fields: [entityId], references: [id])
 
   @@unique([address, network])
+  // One wallet row per entity per network — closes the concurrent-duplicate
+  // hole that PR #57's application-level upsert deferred to this migration.
+  @@unique([entityId, network])
 }
 
 model Payment {
@@ -208,4 +211,18 @@ model LiquidityReservation {
   updatedAt DateTime @updatedAt
 
   payment Payment @relation(fields: [paymentId], references: [id])
+}
+
+// The single operator password for the admin UI. Seeded from ADMIN_USERNAME /
+// ADMIN_PASSWORD on first boot when no row exists; env is ignored once a row
+// is present (otherwise a changed password would revert on the next deploy).
+// Hash is scrypt with a per-row salt — never hashKey() (that is sha256, correct
+// only for high-entropy API keys).
+model AdminCredential {
+  id           String   @id @default("admin")
+  username     String   @unique
+  passwordHash String
+  salt         String
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
 }
