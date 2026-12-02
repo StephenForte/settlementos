@@ -64,6 +64,8 @@
     },
     "hardhat": {
       "ws": "^7.5.14"
-    }
+    },
+    "serialize-javascript": "^7.1.4",
+    "tmp": "^0.2.7"
   }
 }
