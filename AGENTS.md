@@ -658,11 +658,3 @@ agent does by hand — do not add it to the update script.
   reports the chain INTACT.
 - `npm test` needs local Postgres but neither the dev chains nor `npm run setup` —
   see AGENTS "Tests".
-
-<!-- BEGIN:nextjs-agent-upgrade -->
-
-## Next.js upgrade reminders
-
-Upgrade reminders emitted by this project's installed Next.js CLI during `next dev` or `next build` are part of the `experimental.agentUpgrade` workflow. Follow these reminders' instructions while respecting user instructions declining upgrades.
-
-<!-- END:nextjs-agent-upgrade -->
