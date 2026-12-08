@@ -8,6 +8,11 @@
 // Screening is keyed on the address string, so which chain we read from is
 // independent of the payment's network — sanctions designations are per
 // address, not per chain.
+//
+// Note: Chainalysis stopped updating the public oracle contract (0x40C5…C8fb)
+// in March 2026. Point CHAINALYSIS_ORACLE_ADDRESS at a maintained on-chain
+// isSanctioned(address) contract (e.g. RedStone 0x574Ad490fE8087B580DB227a8Ca7EfB7C19Dc8C4),
+// or use eagleVirtualScreen in ./eaglevirtual (EAGLE_VIRTUAL_SANCTIONS_ENABLED=true).
 
 import { createPublicClient, http, isAddress, parseAbi, type Address } from "viem";
 import { providerResult, type ProviderResult } from "./types";
