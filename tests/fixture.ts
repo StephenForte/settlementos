@@ -75,6 +75,9 @@ export function fixtureEnv(databaseUrl: string): Record<string, string> {
     OPENSANCTIONS_API_KEY: "",
     CHAINALYSIS_ORACLE_RPC_URL: "",
     CHAINALYSIS_ORACLE_ADDRESS: "",
+    EAGLE_VIRTUAL_SANCTIONS_ENABLED: "",
+    EAGLE_VIRTUAL_API_KEY: "",
+    EAGLE_VIRTUAL_API_URL: "",
     COMPLIANCE_PROVIDER_TIMEOUT_MS: "",
     // Audit anchoring is on for the suite (so the whole run verifies through the
     // checkpoint path), pinned to a fixed key rather than the dev .env's.
