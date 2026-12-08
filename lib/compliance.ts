@@ -2,7 +2,8 @@
 // standard ProviderResult shape. Two checks can run against real vendor
 // services when their env config is set (see lib/providers/):
 //   - SANCTIONS       → OpenSanctions match API      (OPENSANCTIONS_API_KEY)
-//   - WALLET_RISK_*   → Chainalysis sanctions oracle (CHAINALYSIS_ORACLE_RPC_URL)
+//   - WALLET_RISK_*   → Eagle Virtual API (EAGLE_VIRTUAL_SANCTIONS_ENABLED=true / EAGLE_VIRTUAL_API_KEY)
+//                       or on-chain sanctions oracle (CHAINALYSIS_ORACLE_RPC_URL)
 // Without keys the deterministic mocks run, so demos are repeatable offline:
 //   - KYB/KYC: driven by entity kybStatus
 //   - Sanctions: fails if an entity name contains "sanctioned" (demo hook)
@@ -19,6 +20,7 @@ import { parseAmount } from "./money";
 import { providerResult, type ComplianceStatus, type ProviderResult } from "./providers/types";
 import { openSanctionsScreen } from "./providers/opensanctions";
 import { chainalysisOracleScreen } from "./providers/chainalysis";
+import { eagleVirtualScreen } from "./providers/eaglevirtual";
 import { walletOnNetwork } from "./wallets";
 
 export type { ComplianceStatus, ProviderResult };
@@ -86,6 +88,13 @@ export function openSanctionsEnabled(): boolean {
   return Boolean(process.env.OPENSANCTIONS_API_KEY);
 }
 
+export function eagleVirtualEnabled(): boolean {
+  return Boolean(
+    process.env.EAGLE_VIRTUAL_API_KEY?.trim() ||
+      process.env.EAGLE_VIRTUAL_SANCTIONS_ENABLED === "true"
+  );
+}
+
 export function chainalysisOracleEnabled(): boolean {
   return Boolean(process.env.CHAINALYSIS_ORACLE_RPC_URL);
 }
@@ -108,6 +117,7 @@ export async function walletRiskCheck(wallet: Wallet | null): Promise<ProviderRe
   if (!wallet) return result("platform_policy", "MANUAL_REVIEW", 60, ["wallet_not_registered"]);
   if (!wallet.allowlisted)
     return result("platform_policy", "MANUAL_REVIEW", 55, ["wallet_not_allowlisted"]);
+  if (eagleVirtualEnabled()) return eagleVirtualScreen(wallet.address);
   if (!chainalysisOracleEnabled()) return walletRiskProvider(wallet);
   return chainalysisOracleScreen(wallet.address);
 }
