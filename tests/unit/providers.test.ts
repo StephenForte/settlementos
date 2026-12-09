@@ -4,6 +4,7 @@ import {
   chainalysisOracleScreen,
   DEFAULT_ORACLE_ADDRESS,
 } from "@/lib/providers/chainalysis";
+import { eagleVirtualScreen } from "@/lib/providers/eaglevirtual";
 import { providerTimeoutMs } from "@/lib/providers/http";
 import { sanctionsCheck, walletRiskCheck } from "@/lib/compliance";
 import type { Entity, Wallet } from "@prisma/client";
@@ -230,6 +231,86 @@ describe("chainalysisOracleScreen", () => {
   });
 });
 
+describe("eagleVirtualScreen", () => {
+  const addr = "0x7f367cc41522ce07553e823bf3be79a889debe1b";
+
+  it("FAILs sanctioned addresses with structured API evidence", async () => {
+    const calls = stubFetch(200, {
+      checked_at: 1796743518,
+      sanctions: { status: "SANCTIONED", complete: true, listed_by: ["ofac"] },
+    });
+    const res = await eagleVirtualScreen(addr);
+    expect(res.provider).toBe("eagle_virtual");
+    expect(res.status).toBe("FAIL");
+    expect(res.reason_codes).toContain("wallet_sanctioned");
+    expect(res.raw).toEqual({
+      source: "eaglevirtual.com",
+      checked_address: addr,
+      checked_at: 1796743518,
+      is_sanctioned: true,
+      status: "SANCTIONED",
+      listed_by: ["ofac"],
+    });
+    expect(calls[0].url).toBe(`https://eaglevirtual.com/v1/check/${addr}?only=sanctions`);
+    expect((calls[0].init.headers as Record<string, string>).Authorization).toBeUndefined();
+  });
+
+  it("PASSes NONE and UNSANCTIONED responses and normalizes broken EIP-55 casing", async () => {
+    stubFetch(200, {
+      checked_at: 1796743519,
+      sanctions: { status: "NONE", complete: true, listed_by: [] },
+    });
+    const res = await eagleVirtualScreen("0x7F367CC41522CE07553e823bf3be79A889DEbe1B");
+    expect(res.status).toBe("PASS");
+    expect((res.raw as { checked_address: string; is_sanctioned: boolean })).toMatchObject({
+      checked_address: addr,
+      is_sanctioned: false,
+    });
+
+    stubFetch(200, {
+      sanctions: { status: "UNSANCTIONED", complete: true, listed_by: [] },
+    });
+    expect((await eagleVirtualScreen(addr)).status).toBe("PASS");
+  });
+
+  it("sends optional Bearer key and honors EAGLE_VIRTUAL_API_URL", async () => {
+    vi.stubEnv("EAGLE_VIRTUAL_API_URL", "https://sanctions.example///");
+    vi.stubEnv("EAGLE_VIRTUAL_API_KEY", "  ev_test_key  ");
+    const calls = stubFetch(200, {
+      sanctions: { status: "NONE", complete: true, listed_by: [] },
+    });
+    await eagleVirtualScreen(addr);
+    expect(calls[0].url).toBe(`https://sanctions.example/v1/check/${addr}?only=sanctions`);
+    expect((calls[0].init.headers as Record<string, string>).Authorization).toBe(
+      "Bearer ev_test_key"
+    );
+  });
+
+  it("fails safe on malformed addresses, non-200 status, incomplete payloads, and network errors", async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+    const badAddr = await eagleVirtualScreen("not-an-address");
+    expect(badAddr.status).toBe("MANUAL_REVIEW");
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    stubFetch(503, { error: "unavailable" });
+    const httpErr = await eagleVirtualScreen(addr);
+    expect(httpErr.status).toBe("MANUAL_REVIEW");
+    expect(httpErr.reason_codes).toContain("provider_http_503");
+
+    stubFetch(200, { sanctions: { status: "NONE", complete: false, listed_by: [] } });
+    expect((await eagleVirtualScreen(addr)).status).toBe("MANUAL_REVIEW");
+
+    stubFetch(200, { sanctions: { status: "UNKNOWN", complete: true, listed_by: [] } });
+    expect((await eagleVirtualScreen(addr)).status).toBe("MANUAL_REVIEW");
+
+    vi.stubGlobal("fetch", vi.fn(async () => Promise.reject(new Error("ECONNREFUSED"))));
+    const netErr = await eagleVirtualScreen(addr);
+    expect(netErr.status).toBe("MANUAL_REVIEW");
+    expect(netErr.reason_codes).toContain("provider_error");
+  });
+});
+
 describe("provider registry dispatch", () => {
   it("uses the mock sanctions provider when no API key is set", async () => {
     vi.stubEnv("OPENSANCTIONS_API_KEY", "");
@@ -257,6 +338,23 @@ describe("provider registry dispatch", () => {
     oracleRpc(false);
     const res = await walletRiskCheck(wallet());
     expect(res.provider).toBe("chainalysis_oracle");
+    expect(res.status).toBe("PASS");
+  });
+
+  it("uses Eagle Virtual when EAGLE_VIRTUAL_SANCTIONS_ENABLED is true", async () => {
+    vi.stubEnv("EAGLE_VIRTUAL_SANCTIONS_ENABLED", "true");
+    vi.stubEnv("CHAINALYSIS_ORACLE_RPC_URL", "http://oracle-rpc.test");
+    stubFetch(200, { sanctions: { status: "NONE", complete: true, listed_by: [] } });
+    const res = await walletRiskCheck(wallet());
+    expect(res.provider).toBe("eagle_virtual");
+    expect(res.status).toBe("PASS");
+  });
+
+  it("uses Eagle Virtual when EAGLE_VIRTUAL_API_KEY is set", async () => {
+    vi.stubEnv("EAGLE_VIRTUAL_API_KEY", "ev_test_key");
+    stubFetch(200, { sanctions: { status: "NONE", complete: true, listed_by: [] } });
+    const res = await walletRiskCheck(wallet());
+    expect(res.provider).toBe("eagle_virtual");
     expect(res.status).toBe("PASS");
   });
 
