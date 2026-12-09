@@ -12,9 +12,22 @@ import { fetchJson, failSafe } from "./http";
 export const PROVIDER_NAME = "eagle_virtual";
 export const DEFAULT_API_URL = "https://eaglevirtual.com";
 
-function baseUrl(): string {
+function buildCheckUrl(address: string): string {
   // `||` not `??`: an empty-string env var means "unset", not "empty URL".
-  return (process.env.EAGLE_VIRTUAL_API_URL || DEFAULT_API_URL).replace(/\/+$/, "");
+  let base: URL;
+  try {
+    base = new URL((process.env.EAGLE_VIRTUAL_API_URL || DEFAULT_API_URL).trim());
+  } catch {
+    throw new Error("EAGLE_VIRTUAL_API_URL must be a valid https:// URL");
+  }
+  if (base.protocol !== "https:" || base.username || base.password) {
+    throw new Error("EAGLE_VIRTUAL_API_URL must use an https:// origin without credentials");
+  }
+  const basePath = base.pathname.replace(/\/+$/, "");
+  const endpoint = new URL(base.origin);
+  endpoint.pathname = `${basePath}/v1/check/${encodeURIComponent(address)}`;
+  endpoint.searchParams.set("only", "sanctions");
+  return endpoint.toString();
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -35,7 +48,7 @@ export async function eagleVirtualScreen(walletAddress: string): Promise<Provide
 
   try {
     const { status, body } = await fetchJson(
-      `${baseUrl()}/v1/check/${encodeURIComponent(address)}?only=sanctions`,
+      buildCheckUrl(address),
       { method: "GET", headers }
     );
     if (status !== 200) return failSafe(PROVIDER_NAME, `unexpected status ${status}`, status, body);
