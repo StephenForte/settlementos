@@ -16,6 +16,7 @@ export interface StuckPaymentView {
   sourceNetwork: string;
   /** Live escrow state on the source chain, or null when the RPC read failed. */
   escrowState: string | null;
+  strandedReservation: { amount: string; asset: string; network: string } | null;
   /** Operator detail — this view is OPERATOR-only, so it is not scrubbed. */
   failureReason: string | null;
   settleTxHash: string | null;
@@ -26,6 +27,10 @@ export interface StuckPaymentView {
 
 /** Why this payment is listed, in the operator's terms. */
 function diagnosis(p: StuckPaymentView): string {
+  if (p.strandedReservation) {
+    const { amount, asset, network } = p.strandedReservation;
+    return `Treasury still holds ${amount} ${asset} in reserve on ${network}. Review the reservation.`;
+  }
   if (p.escrowState === null) return "Escrow state unreadable — the source network did not answer.";
   if (p.status === "COMPENSATION_PENDING") {
     return "Escrow was released to treasury but the compensation transfer failed. The sender is still short.";
