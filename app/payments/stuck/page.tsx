@@ -34,7 +34,7 @@ export default async function StuckPaymentsPage() {
   const stuck = (await stuckPayments().catch(() => [])).filter(
     (s) => !isSourceSupersededByRegenesis(s.payment),
   );
-  const payments: StuckPaymentView[] = stuck.map(({ payment, escrowState }) => ({
+  const payments: StuckPaymentView[] = stuck.map(({ payment, escrowState, strandedReservation }) => ({
     id: payment.id,
     status: payment.status,
     senderName: payment.sender.name,
@@ -43,6 +43,7 @@ export default async function StuckPaymentsPage() {
     sourceCurrency: payment.sourceCurrency,
     sourceNetwork: payment.sourceNetwork,
     escrowState,
+    strandedReservation,
     failureReason: payment.failureReason,
     settleTxHash: payment.settleTxHash,
     settleTxUrl: explorerTxUrl(payment.sourceNetwork, payment.settleTxHash, payment.createdAt),
@@ -57,9 +58,8 @@ export default async function StuckPaymentsPage() {
       <header>
         <h1 className="text-2xl font-semibold text-ink">Needs Attention</h1>
         <p className="mt-1 text-sm text-body">
-          Payments whose funds are neither delivered nor returned — a compensation transfer that
-          failed, or an escrow that was never resolved on-chain. Escrow state is read live from the
-          source network.
+          Review unresolved escrows, payouts, compensation transfers and unused treasury
+          reservations. Escrow state is read live from the source network.
         </p>
       </header>
       <Card>
