@@ -15,6 +15,7 @@ import { prisma } from "./db";
 import { audit } from "./audit";
 import { ApiError } from "./api-errors";
 import { CANCELLABLE_STATES, LEASE_RELEASE_STATES, type PaymentStatus } from "./state";
+import { isSourceSupersededByRegenesis } from "./networks";
 import { transitionStatus } from "./transitions";
 import { assetForCurrency, toBaseUnits, type AssetSymbol } from "./assets";
 import {
@@ -923,10 +924,11 @@ async function runCompensationTransfer(compensating: Payment, ctx: CompensationC
 // ---------------------------------------------------------------------------
 
 export interface StuckPayment {
-  /** Destination funds withheld outside the normal reservation lifecycle. */
-  strandedReservation: { amount: string; asset: string; network: string } | null;
-  payment: PaymentWithParties;
-  /** Live escrow state on the source network. Null when the RPC read failed. */
+  payment: PaymentWithParties & {
+    /** Only unused holds. The operator API serializes the payment itself. */
+    reservation?: { status: string; amount: string; asset: string; network: string };
+  };
+  /** Null when the source was reset or the live escrow read failed. */
   escrowState: OnchainPaymentState | null;
 }
 
@@ -973,12 +975,14 @@ export async function stuckPayments(): Promise<StuckPayment[]> {
 
   const rows = await Promise.all(
     candidates.map(async ({ reservation, ...payment }) => ({
-      payment,
-      strandedReservation:
-        reservation?.status === "RESERVED" && outsideReservation.includes(payment.status as PaymentStatus)
-          ? reservation
-          : null,
-      escrowState: executorTestHooks.escrowReadFails
+      payment: {
+        ...payment,
+        reservation:
+          reservation?.status === "RESERVED" && outsideReservation.includes(payment.status as PaymentStatus)
+            ? reservation
+            : undefined,
+      },
+      escrowState: executorTestHooks.escrowReadFails || isSourceSupersededByRegenesis(payment)
         ? null
         : await onchainPaymentState(payment.sourceNetwork, onchainPaymentId(payment.id)).catch(
             () => null
@@ -997,7 +1001,7 @@ export async function stuckPayments(): Promise<StuckPayment[]> {
   // persisted after the escrow released.
   return rows.filter(
     (r) =>
-      r.strandedReservation !== null ||
+      r.payment.reservation !== undefined ||
       r.payment.status === "COMPENSATION_PENDING" ||
       r.payment.status === "PAYOUT_PENDING" ||
       r.escrowState === "INITIATED" ||
