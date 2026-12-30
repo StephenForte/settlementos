@@ -6,6 +6,7 @@ import {
   requirePrincipal,
   scrubAuditDetail,
   scrubFailureReason,
+  scrubPaymentProjection,
 } from "../../guard";
 
 export async function GET(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
@@ -30,10 +31,13 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
   if (!isPlatformRole(principal) && ![payment.senderId, payment.recipientId].includes(principal.entityId!)) {
     return notFound();
   }
-  // Two boundaries, not one: the failureReason column *and* the audit-event detail
-  // that can echo the same operator diagnostics.
+  // Three boundaries: failureReason, audit-event detail, and the tenant
+  // projection of the counterparty entity plus compliance checks.
   const scrubbed = scrubFailureReason(principal, payment);
   return NextResponse.json({
-    payment: { ...scrubbed, auditEvents: scrubAuditDetail(principal, scrubbed.auditEvents) },
+    payment: scrubPaymentProjection(principal, {
+      ...scrubbed,
+      auditEvents: scrubAuditDetail(principal, scrubbed.auditEvents),
+    }),
   });
 }

@@ -109,6 +109,78 @@ export function scrubAuditDetail<T extends { detail: string }>(principal: Princi
   return events.map((e) => ({ ...e, detail: REDACTED_AUDIT_DETAIL }));
 }
 
+/** Keys a tenant may see on the *other* party to a payment. Allow-list: a new
+ *  Entity column cannot ride along unless it is named here. */
+const TENANT_COUNTERPARTY_KEYS = ["id", "externalId", "name", "country"] as const;
+
+/** Keys a tenant may see on a compliance check. Provider, score, reason codes,
+ *  and rawResponse stay operator-internal — a reason code about a counterparty
+ *  is the same class of leak as the raw vendor payload. */
+const TENANT_COMPLIANCE_KEYS = ["id", "checkType", "status", "createdAt"] as const;
+
+type CounterpartySource = {
+  id: string;
+  externalId: string;
+  name: string;
+  country: string;
+};
+
+type ComplianceSource = {
+  id: string;
+  checkType: string;
+  status: string;
+  createdAt: Date | string;
+};
+
+function pickAllowList<T extends object, K extends keyof T>(row: T, keys: readonly K[]): Pick<T, K> {
+  const projected = {} as Pick<T, K>;
+  for (const key of keys) {
+    projected[key] = row[key];
+  }
+  return projected;
+}
+
+function projectPartyForTenant<T extends CounterpartySource>(
+  principal: Principal,
+  party: T
+): T | Pick<T, (typeof TENANT_COUNTERPARTY_KEYS)[number]> {
+  if (principal.entityId && party.id === principal.entityId) return party;
+  return pickAllowList(party, TENANT_COUNTERPARTY_KEYS);
+}
+
+/**
+ * Project a payment graph for tenant callers. Platform roles get the same
+ * reference back. A tenant gets a copy: the counterparty entity is reduced to
+ * id/externalId/name/country with no wallets key, and each compliance check is
+ * reduced to id/checkType/status/createdAt. The caller's own entity row is
+ * unchanged. Never mutate the Prisma row.
+ */
+export function scrubPaymentProjection<
+  T extends {
+    senderId: string;
+    recipientId: string;
+    sender?: CounterpartySource;
+    recipient?: CounterpartySource;
+    complianceChecks?: ComplianceSource[];
+  },
+>(principal: Principal, payment: T): T {
+  if (isPlatformRole(principal)) return payment;
+
+  const projected = { ...payment };
+  if (payment.sender) {
+    projected.sender = projectPartyForTenant(principal, payment.sender) as T["sender"];
+  }
+  if (payment.recipient) {
+    projected.recipient = projectPartyForTenant(principal, payment.recipient) as T["recipient"];
+  }
+  if (payment.complianceChecks) {
+    projected.complianceChecks = payment.complianceChecks.map((check) =>
+      pickAllowList(check, TENANT_COMPLIANCE_KEYS)
+    ) as T["complianceChecks"];
+  }
+  return projected;
+}
+
 /**
  * Authorize a write that drives one payment (quote/execute/cancel): the
  * OPERATOR, or the payment's sender — the party whose funds move. Returns the

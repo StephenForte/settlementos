@@ -7,6 +7,7 @@ import {
   authorizePaymentWrite,
   scrubAuditDetail,
   scrubFailureReason,
+  scrubPaymentProjection,
 } from "@/app/api/guard";
 import { SAFE_FAILURE_SUMMARY } from "@/lib/api-errors";
 import type { Principal } from "@/lib/auth";
@@ -94,5 +95,65 @@ describe("scrubAuditDetail", () => {
     }
     expect(events[0].detail).toContain("mockJPY");
     expect(scrubbed[0]).not.toBe(events[0]);
+  });
+});
+
+describe("scrubPaymentProjection", () => {
+  const senderEntity = {
+    id: "ent_sender",
+    externalId: "ext_sender",
+    name: "Sender Co",
+    country: "US",
+    kybStatus: "PASSED",
+    wallets: [{ address: "0xown", riskScore: 1 }],
+  };
+  const recipientEntity = {
+    id: "ent_recipient",
+    externalId: "ext_recipient",
+    name: "Recipient Co",
+    country: "JP",
+    kybStatus: "PASSED",
+    wallets: [{ address: "0xcounterparty", riskScore: 9 }],
+  };
+  const check = {
+    id: "chk_1",
+    checkType: "SANCTIONS",
+    status: "PASS",
+    createdAt: new Date("2026-01-01T00:00:00Z"),
+    provider: "opensanctions",
+    score: 0,
+    reasonCodes: '["HIT"]',
+    rawResponse: '{"secret":true}',
+  };
+  const row = {
+    id: "pay_1",
+    senderId: "ent_sender",
+    recipientId: "ent_recipient",
+    sender: senderEntity,
+    recipient: recipientEntity,
+    complianceChecks: [check],
+  };
+
+  it("returns the same reference for a platform principal", () => {
+    expect(scrubPaymentProjection(operator, row)).toBe(row);
+    expect(scrubPaymentProjection(reviewer, row)).toBe(row);
+  });
+
+  it("returns a copy for a tenant and does not mutate the input row", () => {
+    const projected = scrubPaymentProjection(sender, row);
+    expect(projected).not.toBe(row);
+    expect(row.recipient.kybStatus).toBe("PASSED");
+    expect(row.recipient.wallets[0].address).toBe("0xcounterparty");
+    expect(row.complianceChecks[0].rawResponse).toBe('{"secret":true}');
+    expect(row.sender).toBe(senderEntity);
+    expect(projected.sender).toBe(senderEntity);
+    expect(Object.keys(projected.recipient).sort()).toEqual(["country", "externalId", "id", "name"]);
+    expect(projected.recipient).not.toHaveProperty("wallets");
+    expect(Object.keys(projected.complianceChecks[0]).sort()).toEqual([
+      "checkType",
+      "createdAt",
+      "id",
+      "status",
+    ]);
   });
 });

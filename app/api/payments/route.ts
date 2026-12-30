@@ -19,6 +19,7 @@ import {
   requirePrincipal,
   requireRole,
   scrubFailureReason,
+  scrubPaymentProjection,
 } from "../guard";
 import { withIdempotentWrite } from "../idempotency";
 import { parsePageOr400 } from "../pagination";
@@ -73,7 +74,7 @@ export async function GET(req: NextRequest) {
 
   const { rows: payments, nextCursor, hasMore } = toPage(rows, page.limit, (p) => p.id);
   return NextResponse.json({
-    payments: payments.map((p) => scrubFailureReason(principal, p)),
+    payments: payments.map((p) => scrubPaymentProjection(principal, scrubFailureReason(principal, p))),
     next_cursor: nextCursor,
     has_more: hasMore,
   });
