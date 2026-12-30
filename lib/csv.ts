@@ -2,6 +2,6 @@
 export function csvCell(value: unknown): string {
   const s = String(value ?? "");
   // Neutralise before quoting: the apostrophe must be part of the cell value.
-  const safe = /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
+  const safe = /^[=+\-@\t\r\uFF1D\uFF0B\uFF0D\uFF20]/.test(s) ? `'${s}` : s;
   return /[",\n\r]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
 }

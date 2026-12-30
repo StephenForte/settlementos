@@ -6,6 +6,7 @@ import { describe, it, expect } from "vitest";
 import {
   authorizePaymentWrite,
   scrubAuditDetail,
+  scrubComplianceOutcome,
   scrubFailureReason,
   scrubPaymentProjection,
 } from "@/app/api/guard";
@@ -155,5 +156,38 @@ describe("scrubPaymentProjection", () => {
       "id",
       "status",
     ]);
+  });
+});
+
+describe("scrubComplianceOutcome", () => {
+  const outcome = {
+    overall: "REJECTED" as const,
+    checks: [
+      {
+        checkType: "SANCTIONS",
+        result: {
+          status: "FAIL" as const,
+          score: 100,
+          reason_codes: ["sanctions_list_match"],
+          provider: "opensanctions",
+          timestamp: "2026-01-01T00:00:00.000Z",
+          raw: { match: true },
+        },
+      },
+    ],
+  };
+
+  it("hands platform roles the same reference", () => {
+    expect(scrubComplianceOutcome(operator, outcome)).toBe(outcome);
+    expect(scrubComplianceOutcome(reviewer, outcome)).toBe(outcome);
+  });
+
+  it("reduces a tenant to overall plus checkType/status, without mutating the input", () => {
+    const before = structuredClone(outcome);
+    expect(scrubComplianceOutcome(sender, outcome)).toStrictEqual({
+      overall: "REJECTED",
+      checks: [{ checkType: "SANCTIONS", status: "FAIL" }],
+    });
+    expect(outcome).toEqual(before);
   });
 });

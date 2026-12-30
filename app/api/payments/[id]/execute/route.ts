@@ -13,6 +13,7 @@ import {
   invalidRequest,
   notFound,
   requirePrincipal,
+  scrubComplianceOutcome,
 } from "../../../guard";
 import { withIdempotentWrite } from "../../../idempotency";
 import type { Principal } from "@/lib/auth";
@@ -105,16 +106,18 @@ async function runExecute(principal: Principal, id: string, body: { route_id?: s
       });
 
       const outcome = await runComplianceChecks(id);
+      // Projected before any response exists, so an idempotent replay stores the projection.
+      const compliance = scrubComplianceOutcome(principal, outcome);
       if (outcome.overall === "REJECTED") {
         payment = await transitionStatus(payment, "REJECTED", { detail: { by: "compliance_gate" }, actor });
-        return NextResponse.json({ payment_id: id, status: payment.status, compliance: outcome }, { status: 200 });
+        return NextResponse.json({ payment_id: id, status: payment.status, compliance }, { status: 200 });
       }
       if (outcome.overall === "MANUAL_REVIEW") {
         payment = await transitionStatus(payment, "MANUAL_REVIEW", {
           detail: { reason: "compliance_flags" },
           actor,
         });
-        return NextResponse.json({ payment_id: id, status: payment.status, compliance: outcome }, { status: 200 });
+        return NextResponse.json({ payment_id: id, status: payment.status, compliance }, { status: 200 });
       }
       payment = await transitionStatus(payment, "APPROVED", { detail: { by: "compliance_gate" }, actor });
     } catch (e) {

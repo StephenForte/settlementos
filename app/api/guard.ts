@@ -9,6 +9,7 @@
 import { NextResponse } from "next/server";
 import { authenticate, isPlatformRole, type Principal, type Role } from "@/lib/auth";
 import { apiError, fromThrown, SAFE_FAILURE_SUMMARY, type ApiErrorCode } from "@/lib/api-errors";
+import type { ComplianceOutcome } from "@/lib/compliance";
 
 // Re-exported so route handlers keep importing it from the guard layer while the
 // pure definition lives beside Principal in lib/auth.ts (server components use it).
@@ -179,6 +180,20 @@ export function scrubPaymentProjection<
     ) as T["complianceChecks"];
   }
   return projected;
+}
+
+/**
+ * Project the execute response's compliance outcome. Platform roles get the same
+ * reference back. A tenant gets the overall verdict and each check's type and
+ * status only: provider, score, reason codes, timestamp, and the raw vendor
+ * response stay operator-internal. Allow-list, like scrubPaymentProjection.
+ */
+export function scrubComplianceOutcome(principal: Principal, outcome: ComplianceOutcome) {
+  if (isPlatformRole(principal)) return outcome;
+  return {
+    overall: outcome.overall,
+    checks: outcome.checks.map((c) => ({ checkType: c.checkType, status: c.result.status })),
+  };
 }
 
 /**
