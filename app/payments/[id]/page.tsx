@@ -78,6 +78,9 @@ export default function PaymentDetailPage({ params }: { params: Promise<{ id: st
   const isTerminalBad = ["REJECTED", "FAILED", "CANCELLED", "REFUNDED", "EXPIRED", "COMPENSATED"].includes(
     status
   );
+  const showComplianceInternals = payment.complianceChecks.some(
+    (c: any) => c.provider != null || c.score != null || c.reasonCodes != null
+  );
 
   return (
     <div className="max-w-5xl space-y-6">
@@ -316,31 +319,36 @@ export default function PaymentDetailPage({ params }: { params: Promise<{ id: st
         </Card>
       )}
 
-      {/* Compliance checks */}
+      {/* Compliance checks. Tenant reads omit provider/score/reasonCodes, so
+          those columns render only when the payload still carries them. */}
       {payment.complianceChecks.length > 0 && (
         <Card title="Compliance Checks">
           <table className="w-full text-left text-sm">
             <thead className="text-xs uppercase tracking-wider text-body">
               <tr>
                 <th className="pb-2 pr-4">Check</th>
-                <th className="pb-2 pr-4">Provider</th>
+                {showComplianceInternals && <th className="pb-2 pr-4">Provider</th>}
                 <th className="pb-2 pr-4">Status</th>
-                <th className="pb-2 pr-4">Score</th>
-                <th className="pb-2">Reason Codes</th>
+                {showComplianceInternals && <th className="pb-2 pr-4">Score</th>}
+                {showComplianceInternals && <th className="pb-2">Reason Codes</th>}
               </tr>
             </thead>
             <tbody className="divide-y divide-mute">
               {payment.complianceChecks.map((c: any) => (
                 <tr key={c.id}>
                   <td className="py-2 pr-4 text-ink">{c.checkType.replaceAll("_", " ")}</td>
-                  <td className="py-2 pr-4 font-mono text-xs text-body">{c.provider}</td>
+                  {showComplianceInternals && (
+                    <td className="py-2 pr-4 font-mono text-xs text-body">{c.provider}</td>
+                  )}
                   <td className="py-2 pr-4">
                     <StatusBadge status={c.status} />
                   </td>
-                  <td className="py-2 pr-4 text-ink-mid">{c.score}</td>
-                  <td className="py-2 text-xs text-body">
-                    {JSON.parse(c.reasonCodes).join(", ") || "—"}
-                  </td>
+                  {showComplianceInternals && <td className="py-2 pr-4 text-ink-mid">{c.score}</td>}
+                  {showComplianceInternals && (
+                    <td className="py-2 text-xs text-body">
+                      {c.reasonCodes ? JSON.parse(c.reasonCodes).join(", ") || "—" : "—"}
+                    </td>
+                  )}
                 </tr>
               ))}
             </tbody>

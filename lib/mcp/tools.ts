@@ -11,7 +11,7 @@ import { toPage } from "../pagination";
 import { paymentScopeWhere, visiblePaymentsWhere } from "../session";
 import { currentIndexOf, positionDerivedValue } from "../treasury";
 import { walletOnNetwork } from "../wallets";
-import { scrubAuditDetail, scrubFailureReason } from "../../app/api/guard";
+import { scrubAuditDetail, scrubFailureReason, scrubPaymentProjection } from "../../app/api/guard";
 import { ChainUnavailableError } from "./errors";
 import { pageFromArgs } from "./page";
 
@@ -74,7 +74,7 @@ export async function listPayments(principal: Principal, args: { limit?: number;
 
   const { rows: payments, nextCursor, hasMore } = toPage(rows, page.limit, (p) => p.id);
   return {
-    payments: payments.map((p) => scrubFailureReason(principal, p)),
+    payments: payments.map((p) => scrubPaymentProjection(principal, scrubFailureReason(principal, p))),
     next_cursor: nextCursor,
     has_more: hasMore,
   };
@@ -99,7 +99,10 @@ export async function getPayment(principal: Principal, args: { payment_id: strin
   if (!payment) throw new ApiError("not_found");
   const scrubbed = scrubFailureReason(principal, payment);
   return {
-    payment: { ...scrubbed, auditEvents: scrubAuditDetail(principal, scrubbed.auditEvents) },
+    payment: scrubPaymentProjection(principal, {
+      ...scrubbed,
+      auditEvents: scrubAuditDetail(principal, scrubbed.auditEvents),
+    }),
   };
 }
 
