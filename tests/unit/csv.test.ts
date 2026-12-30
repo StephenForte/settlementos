@@ -6,6 +6,14 @@ describe("csvCell", () => {
     expect(csvCell(`${prefix}value`)).toBe(`'${prefix}value`);
   });
 
+  it.each(["\uFF1D", "\uFF0B", "\uFF0D", "\uFF20"])("neutralises the leading full-width %j", (prefix) => {
+    expect(csvCell(`${prefix}value`)).toBe(`'${prefix}value`);
+  });
+
+  it.each(["a\uFF1D", "a\uFF0B", "a\uFF0D", "a\uFF20"])("leaves a non-leading full-width %j alone", (value) => {
+    expect(csvCell(value)).toBe(value);
+  });
+
   it("neutralises and quotes a leading carriage return", () => {
     expect(csvCell("\rvalue")).toBe("\"'\rvalue\"");
   });

@@ -271,7 +271,9 @@ dev schema sync uses `prisma db push` inside setup; the deployed path is
   the permitted keys), never copy-and-delete, so a new column on Entity, Wallet,
   or ComplianceCheck cannot reach a tenant without a test changing. All four read
   surfaces use it: GET /api/payments, GET /api/payments/[id], and MCP
-  `list_payments` / `get_payment`. A client page that renders compliance checks
+  `list_payments` / `get_payment`. The execute response is the fifth surface: for a
+  tenant its `compliance` field is `{ overall, checks: [{ checkType, status }] }`
+  (`scrubComplianceOutcome` helper in guard.ts). A client page that renders compliance checks
   must tolerate the missing `provider` / `score` / `reasonCodes`. A reason code
   about a counterparty is the same class of leak as the raw vendor payload.
 - **Server components gate themselves — the API filter does not cover them**: a
@@ -336,13 +338,15 @@ dev schema sync uses `prisma db push` inside setup; the deployed path is
   as an instant it is that day's midnight, which silently drops everything
   exported-for made since.
 - **Every exported CSV cell goes through `csvCell`** (lib/csv.ts): it prefixes a
-  single quote when the value starts with `=`, `+`, `-`, `@`, tab, or CR, *then*
+  single quote when the value starts with `=`, `+`, `-`, `@`, tab, CR, or the
+  full-width U+FF1D, U+FF0B, U+FF0D, U+FF20, *then*
   applies RFC 4180 quoting — prefix first, or the quote ends up outside the
   quoted field. Every cell and the header, no per-column opt-out: tenants write
   `reference_id` (and `memo` / `purpose`, stored but not exported yet), and an
   operator opens the file in a spreadsheet. Neutralise on export only — the
   stored value stays what the client sent. Not covered: leading whitespace
-  before a trigger character, and Unicode look-alikes of `=`.
+  before a trigger character, and other Unicode
+  look-alikes.
 - **API shape**: JSON request/response fields are `snake_case`; Prisma models are
   `camelCase`. Keep route handlers thin.
 - **Reserved liquidity is untouchable, and "free" is defined once**: only the treasury
