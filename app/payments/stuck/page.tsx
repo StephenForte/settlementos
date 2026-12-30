@@ -1,6 +1,6 @@
 import Link from "next/link";
 import { formatAmount } from "@/lib/assets";
-import { explorerTxUrl, isSourceSupersededByRegenesis, isSupersededByRegenesis } from "@/lib/networks";
+import { explorerTxUrl, isSourceSupersededByRegenesis } from "@/lib/networks";
 import { stuckPayments } from "@/lib/executor";
 import { currentPrincipal } from "@/lib/session";
 import { Card } from "@/components/ui";
@@ -29,12 +29,11 @@ export default async function StuckPaymentsPage() {
 
   // Degrades on its own per payment (escrowState: null), but a chain that is not
   // deployed at all throws — an empty list beats a 500 on the repair view.
-  // Hide only a wiped *source* — escrow and compensation live there. A live
-  // source with a wiped ForteL2 destination is still repairable.
+  // A source reset removes the escrow, but a DB hold still reduces free liquidity.
   const stuck = (await stuckPayments().catch(() => [])).filter(
-    (s) => !isSourceSupersededByRegenesis(s.payment),
+    ({ payment }) => payment.reservation || !isSourceSupersededByRegenesis(payment),
   );
-  const payments: StuckPaymentView[] = stuck.map(({ payment, escrowState, strandedReservation }) => ({
+  const payments: StuckPaymentView[] = stuck.map(({ payment, escrowState }) => ({
     id: payment.id,
     status: payment.status,
     senderName: payment.sender.name,
@@ -43,13 +42,11 @@ export default async function StuckPaymentsPage() {
     sourceCurrency: payment.sourceCurrency,
     sourceNetwork: payment.sourceNetwork,
     escrowState,
-    strandedReservation,
+    strandedReservation: payment.reservation ?? null,
     failureReason: payment.failureReason,
     settleTxHash: payment.settleTxHash,
     settleTxUrl: explorerTxUrl(payment.sourceNetwork, payment.settleTxHash, payment.createdAt),
-    settleTxNote: isSupersededByRegenesis(payment.sourceNetwork, payment.createdAt)
-      ? "chain re-genesised"
-      : null,
+    sourceSuperseded: isSourceSupersededByRegenesis(payment),
     createdAt: payment.createdAt.toISOString(),
   }));
 
@@ -59,7 +56,7 @@ export default async function StuckPaymentsPage() {
         <h1 className="text-2xl font-semibold text-ink">Needs Attention</h1>
         <p className="mt-1 text-sm text-body">
           Review unresolved escrows, payouts, compensation transfers and unused treasury
-          reservations. Escrow state is read live from the source network.
+          reservations. Escrow state is read live unless the source chain was reset.
         </p>
       </header>
       <Card>
