@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
+import { GET as paymentsGET } from "@/app/api/payments/route";
 import { POST as cancelPOST } from "@/app/api/payments/[id]/cancel/route";
 import { API_KEY_HEADER } from "@/lib/auth";
 import { prisma } from "@/lib/db";
@@ -142,7 +143,14 @@ describe("stranded reservations", () => {
         data: { paymentId: id, asset: "mockJPY", network: "base-local", amount: "100" },
       });
       try {
-        expect(await find()).toMatchObject({ payment: { id, status }, escrowState: "NONE" });
+        const reservation = { status: "RESERVED", asset: "mockJPY", network: "base-local", amount: "100" };
+        expect(await find()).toMatchObject({ payment: { id, status, reservation }, escrowState: "NONE" });
+        const response = await paymentsGET(new NextRequest("http://test.local/api/payments?stuck=true", {
+          headers: { [API_KEY_HEADER]: API_KEYS.operator },
+        }));
+        expect(response.status).toBe(200);
+        const row = (await response.json()).payments.find((p: { id: string }) => p.id === id);
+        expect(row.reservation).toEqual(reservation);
       } finally {
         // Leave audited payments intact and restore the shared fixture's free balance.
         await prisma.liquidityReservation.update({
