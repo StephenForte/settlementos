@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
 import { audit } from "@/lib/audit";
+import { csvCell } from "@/lib/csv";
 import { actorOf, invalidRequest, requireRole } from "../guard";
 
 /** How far back an export reaches when the caller names no range. */
@@ -108,11 +109,6 @@ export async function GET(req: NextRequest) {
     "ledger_credit_amount",
   ];
 
-  const esc = (v: unknown) => {
-    const s = String(v ?? "");
-    return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-  };
-
   const rows = payments.map((p) => {
     const fee = p.feeJson ? (JSON.parse(p.feeJson).platform_fee as string) : "";
     const credit = p.ledgerCredits.reduce((sum, c) => sum + Number(c.amount), 0);
@@ -137,7 +133,7 @@ export async function GET(req: NextRequest) {
       p.destinationTxHash ?? "",
       credit || "",
     ]
-      .map(esc)
+      .map(csvCell)
       .join(",");
   });
 
@@ -148,7 +144,7 @@ export async function GET(req: NextRequest) {
     actorOf(principal)
   );
 
-  return new NextResponse([header.join(","), ...rows].join("\n"), {
+  return new NextResponse([header.map(csvCell).join(","), ...rows].join("\n"), {
     headers: {
       "Content-Type": "text/csv",
       "Content-Disposition": `attachment; filename="settlementos-reconciliation.csv"`,
