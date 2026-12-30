@@ -88,6 +88,7 @@ dev schema sync uses `prisma db push` inside setup; the deployed path is
 | [lib/auth.ts](lib/auth.ts) | API-key identity: `authenticate(request)` (`x-api-key` header → `sos_key` cookie) → `Principal { keyId, role, entityId?, label }` or null. Roles OPERATOR/REVIEWER/ENTITY; only sha256 hashes are stored. `keyId` is the `ApiKey.id` — the stable per-caller identity anything keyed by principal uses. **Identity only — routes enforce authorization** |
 | [lib/idempotency.ts](lib/idempotency.ts) | Idempotent-write records: `beginIdempotent()` (reserve the key or report replay/mismatch/in-flight), `completeIdempotent()` / `abandonIdempotent()`, `hashRequest()` (canonical, key-order-independent body fingerprint), `IDEMPOTENCY_TTL_MS` (24h, checked at read time — no cron). Framework-free; the response half is app/api/idempotency.ts |
 | [lib/rate-limit.ts](lib/rate-limit.ts) | In-memory sliding-window limiter: `consumeRateLimit(key, {limit, windowMs, now})` → `RateLimitDecision`, `resetRateLimits()` (test-only). `now` is a **parameter**, so the window is testable without fake timers. Per-process by design — behind >1 instance it becomes a per-instance limit, and the fix is a shared store, not a cleverer Map |
+| [lib/csv.ts](lib/csv.ts) | `csvCell(value)`: the one CSV cell encoder — spreadsheet-formula neutralisation, then RFC 4180 quoting. Framework-free |
 | [lib/pagination.ts](lib/pagination.ts) | The bound on every list read: `parsePageRequest(searchParams)` → `{limit, cursor}` (default 50, max 200, canonical-integer grammar — `Number("1e3")` is 1000, so a regex decides), `toPage(rows, limit, idOf)` (fetch `limit + 1`, the extra row *is* the `has_more` evidence and is dropped), `PaginationError` → a route's 400 |
 | [app/api/limits.ts](app/api/limits.ts) | The HTTP half of both: `beginWrite(req, principal)` → `{body}` **or** the 429/413 to return (same narrowing convention as guard.ts), `enforceWriteRateLimit()` for the bodyless writes, `rateLimitKey()` (principal → `key:<keyId>`, else `ip:<addr>` — the address read per `TRUSTED_PROXY_HOPS`, see gotcha), `WRITE_RATE_LIMIT` (30/min, `RATE_LIMIT_WRITES_PER_MINUTE` overrides), `MAX_BODY_BYTES` (64KB) |
 | [lib/session.ts](lib/session.ts) | Next-only half of auth: `currentPrincipal()` resolves the `sos_key` cookie via `cookies()` for **server components** (which have no `Request`); `paymentScopeWhere(principal)` is the page-side tenant filter mirroring GET /api/payments; `sessionCookieOptions()` is the one place the cookie's flags are defined. Keep `next/headers` out of lib/auth.ts so route tests can pass a plain `Request`. Pages gate with these + `<AuthRequired>` (components/auth-required.tsx) |
@@ -119,12 +120,23 @@ dev schema sync uses `prisma db push` inside setup; the deployed path is
 - **One execution attempt per payment**: `executePayment` claims `Payment.executionLeaseId`
   with a CAS (`where { id, status: "APPROVED", executionLeaseId: null }`) *before* it reads
   a chain or moves a token — a second concurrent execute throws `ExecutionLeaseError` having
-  touched no chain state. The lease is re-asserted inside the `$transaction` that writes the
-  `LiquidityReservation`, so a reservation can never exist without the lease that authorized
-  it. `transitionStatus` releases the lease on any `LEASE_RELEASE_STATES` status (lib/state.ts:
+  touched no chain state. The `LiquidityReservation` is written inside the APPROVED →
+  LIQUIDITY_RESERVED transition itself (`afterSwap`, with `expectedLeaseId` set to the claim), so
+  reservation, status, and audit event commit together or not at all: a reservation can never
+  exist without the lease that authorized it, nor on a payment still APPROVED. `transitionStatus` releases the lease on any `LEASE_RELEASE_STATES` status (lib/state.ts:
   the terminal set + FAILED), and the executor's `finally` is the backstop for throws that never
   reach a transition — a stranded lease locks a payment out of every retry. The status check
   before the claim is *not* what decides the race; the claim is.
+- **A lease check on a transition is opt-in, and cancel opts in**: `transitionStatus` adds
+  `executionLeaseId` to its CAS only when the caller passes `expectedLeaseId` — `null` means
+  "nobody is executing this", a string means "I am". Exactly two callers pass it: the cancel
+  route (`null`) and the executor's reserve step (its own lease). Never make it unconditional:
+  the executor, its failure exits, and both repair paths advance payments *while holding* the
+  lease, and would 409 themselves mid-flight. Cancel must opt in because a status-only cancel
+  could win against a running execute (SEC-1, 2026-12-29) and strand whatever that attempt had
+  already reserved. Consequence, accepted: an abandoned lease on an APPROVED payment blocks
+  cancel as well as execute. Nothing is escrowed or reserved for such a payment; who may clear
+  the lease is an operator decision that is still open.
 - **Audit only what happened, in the same transaction as what happened**: a status
   change is audited *after* its CAS reports a row was updated, and inside the same
   `prisma.$transaction` — a writer that lost the race must leave no event, and a
@@ -251,6 +263,17 @@ dev schema sync uses `prisma db push` inside setup; the deployed path is
   route redacts `auditEvents[].detail` for tenants (`scrubAuditDetail`), because the
   same operator diagnostics scrubbed from `failureReason` also ride inside the audit
   events transitionStatus merges the failed transition's columns into.
+- **Tenant payment reads are projected by allow-list**: for a non-platform principal,
+  `scrubPaymentProjection` (app/api/guard.ts) reduces the *counterparty* entity to
+  `id / externalId / name / country` with no `wallets` key, and every compliance
+  check to `id / checkType / status / createdAt`. The caller's own entity row is
+  unchanged; platform roles get the unprojected graph. It is an allow-list (pick
+  the permitted keys), never copy-and-delete, so a new column on Entity, Wallet,
+  or ComplianceCheck cannot reach a tenant without a test changing. All four read
+  surfaces use it: GET /api/payments, GET /api/payments/[id], and MCP
+  `list_payments` / `get_payment`. A client page that renders compliance checks
+  must tolerate the missing `provider` / `score` / `reasonCodes`. A reason code
+  about a counterparty is the same class of leak as the raw vendor payload.
 - **Server components gate themselves — the API filter does not cover them**: a
   page reads Prisma directly (no `Request`), so tenant isolation lives in the page,
   not a shared route guard. Every page resolves `currentPrincipal()` (lib/session)
@@ -312,6 +335,14 @@ dev schema sync uses `prisma db push` inside setup; the deployed path is
   table (AUDIT.md). A bare `YYYY-MM-DD` upper bound means the **whole day**: read
   as an instant it is that day's midnight, which silently drops everything
   exported-for made since.
+- **Every exported CSV cell goes through `csvCell`** (lib/csv.ts): it prefixes a
+  single quote when the value starts with `=`, `+`, `-`, `@`, tab, or CR, *then*
+  applies RFC 4180 quoting — prefix first, or the quote ends up outside the
+  quoted field. Every cell and the header, no per-column opt-out: tenants write
+  `reference_id` (and `memo` / `purpose`, stored but not exported yet), and an
+  operator opens the file in a spreadsheet. Neutralise on export only — the
+  stored value stays what the client sent. Not covered: leading whitespace
+  before a trigger character, and Unicode look-alikes of `=`.
 - **API shape**: JSON request/response fields are `snake_case`; Prisma models are
   `camelCase`. Keep route handlers thin.
 - **Reserved liquidity is untouchable, and "free" is defined once**: only the treasury
@@ -373,7 +404,13 @@ dev schema sync uses `prisma db push` inside setup; the deployed path is
   the payment is **kept**; only INITIATED/SETTLED/null keep it, while NONE (a
   reservation whose escrow tx reverted before mining) and REFUNDED are done —
   unknown is not the same as fine, and a flaky RPC must never make a stranded
-  payment vanish from the one view that would surface it.
+  payment vanish from the one view that would surface it. Separately from escrow,
+  a payment holding a **RESERVED** reservation in a status that can no longer use
+  it (anything before LIQUIDITY_RESERVED or at a lease-release state) is always
+  listed, whatever the escrow reads — that hold is DB state that
+  `freeTreasuryBalance()` keeps subtracting, so NONE or REFUNDED escrow does not
+  make it finished. A source wiped by re-genesis reads as `escrowState: null`
+  without an RPC call.
 - **Repairing is not retrying**: `repairCompensation()` re-sends real money, so it
   claims the same execution lease (CAS on COMPENSATION_PENDING + `executionLeaseId`
   null), re-reads the escrow (only a *released* escrow may be repaid from treasury),

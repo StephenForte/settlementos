@@ -225,6 +225,14 @@ implementation status and the JLTXX-inspired tokenized-MMF phase).
   from L1), span batches (shipped 2026-08-13, ~12× L1 cost reduction,
   invisible to SettlementOS), and fee provenance recorded in the
   regulatory memos §10, README, and AGENTS.md.
+- Security scan wave SEC-1..3 complete (2026-12-29, PRs #101–#103; record in
+  `tasks/security-scan-2026-12-29.md`): cancel can no longer strand a liquidity
+  reservation (opt-in lease check on `transitionStatus`, reservation committed
+  inside the LIQUIDITY_RESERVED transition, unused holds listed in the stuck
+  view); tenant payment reads project the counterparty and compliance checks by
+  allow-list (`scrubPaymentProjection`); every reconciliation CSV cell goes
+  through `csvCell` (lib/csv.ts). Suite now 713 tests. Open: who may clear an
+  abandoned execution lease (operator decision).
 - NEXT: optional F6 explorer address book — build it so the ForteL2 rows can
   be **re-keyed** after the re-genesis rather than holding it until then (an
   earlier note here said those addresses were "now final", which the
