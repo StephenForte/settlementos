@@ -33,7 +33,10 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
   // A payment can start executing between the read above and this write, so the
   // CAS — not the CANCELLABLE_STATES check — is what makes the cancel safe.
   try {
-    const updated = await transitionStatus(payment, "CANCELLED", { actor: actorOf(principal) });
+    const updated = await transitionStatus(payment, "CANCELLED", {
+      actor: actorOf(principal),
+      expectedLeaseId: null,
+    });
     return NextResponse.json({ payment_id: id, status: updated.status });
   } catch (e) {
     return caughtErrorResponse(e, "internal", "payments.cancel");
