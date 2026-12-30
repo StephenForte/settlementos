@@ -14,7 +14,7 @@ import type { Payment, Prisma } from "@prisma/client";
 import { prisma } from "./db";
 import { audit } from "./audit";
 import { ApiError } from "./api-errors";
-import { type PaymentStatus } from "./state";
+import { CANCELLABLE_STATES, LEASE_RELEASE_STATES, type PaymentStatus } from "./state";
 import { transitionStatus } from "./transitions";
 import { assetForCurrency, toBaseUnits, type AssetSymbol } from "./assets";
 import {
@@ -287,7 +287,8 @@ export async function executePayment(paymentId: string): Promise<Payment> {
   });
 
   if (payment.status !== "APPROVED") {
-    throw new Error(`Payment must be APPROVED to execute (current: ${payment.status})`);
+    // The route may have observed APPROVED just before another writer won.
+    throw new ApiError("conflict", "Payment must be APPROVED to execute");
   }
 
   return withExecutionLease(paymentId, "APPROVED", (leaseId) =>
@@ -375,34 +376,24 @@ async function runExecution(claimed: PaymentWithParties, leaseId: string): Promi
     await setStatus(payment, "FAILED", { failureReason });
     throw new Error(failureReason);
   }
-  // Lease and reservation are written together: re-asserting the lease inside the
-  // same transaction is what makes a reservation impossible without it. The claim
-  // is re-checked rather than assumed — between the claim and here the payment ran
-  // an auto-recall and a chain read, and a reservation held by an attempt that no
-  // longer owns the payment would silently withhold liquidity from everyone else.
-  await prisma.$transaction(async (tx) => {
-    const { count } = await tx.payment.updateMany({
-      where: { id: payment.id, status: "APPROVED", executionLeaseId: leaseId },
-      data: { leasedAt: new Date() },
-    });
-    if (count === 0) throw new ExecutionLeaseError(payment.id);
-    await tx.liquidityReservation.upsert({
-      where: { paymentId: payment.id },
-      create: {
-        paymentId: payment.id,
-        asset: destAsset.symbol,
-        network: destNet,
-        amount: destAmount,
-      },
-      update: { asset: destAsset.symbol, network: destNet, amount: destAmount, status: "RESERVED" },
-    });
-  });
+  // Match the original claim even if a route fallback refreshed the local row.
+  // The swap locks the payment before the upsert. Both writes and their audit
+  // commit together, so a lost lease or status race leaves no reservation.
+  const reservation = { asset: destAsset.symbol, network: destNet, amount: destAmount };
   payment = {
     ...payment,
-    ...(await setStatus(payment, "LIQUIDITY_RESERVED", {}, {
-      reservedAmount: destAmount,
-      asset: destAsset.symbol,
-      network: destNet,
+    ...(await transitionStatus(claimed, "LIQUIDITY_RESERVED", {
+      expectedLeaseId: leaseId,
+      data: { leasedAt: new Date() },
+      auditData: {}, // Keep lease bookkeeping out of the audit detail.
+      detail: { reservedAmount: destAmount, asset: destAsset.symbol, network: destNet },
+      afterSwap: async (tx) => {
+        await tx.liquidityReservation.upsert({
+          where: { paymentId: claimed.id },
+          create: { paymentId: claimed.id, ...reservation },
+          update: { ...reservation, status: "RESERVED" },
+        });
+      },
     })),
   };
 
@@ -932,6 +923,8 @@ async function runCompensationTransfer(compensating: Payment, ctx: CompensationC
 // ---------------------------------------------------------------------------
 
 export interface StuckPayment {
+  /** Destination funds withheld outside the normal reservation lifecycle. */
+  strandedReservation: { amount: string; asset: string; network: string } | null;
   payment: PaymentWithParties;
   /** Live escrow state on the source network. Null when the RPC read failed. */
   escrowState: OnchainPaymentState | null;
@@ -939,7 +932,7 @@ export interface StuckPayment {
 
 /**
  * Payments an operator may still owe an action: the compensation transfers that
- * failed, plus the FAILED attempts whose escrow was never resolved on-chain.
+ * failed, unresolved payouts and escrows, and unused treasury reservations.
  *
  * The DB cannot answer this alone — a FAILED payment is only really finished if
  * its escrow came back — so each candidate is checked against its source chain.
@@ -948,6 +941,8 @@ export interface StuckPayment {
  * stranded payment disappear from the one view that would surface it.
  */
 export async function stuckPayments(): Promise<StuckPayment[]> {
+  // Before reservation and after execution, no payment can use a live hold.
+  const outsideReservation = [...CANCELLABLE_STATES, ...LEASE_RELEASE_STATES];
   const candidates = await prisma.payment.findMany({
     where: {
       OR: [
@@ -965,15 +960,24 @@ export async function stuckPayments(): Promise<StuckPayment[]> {
         // null, and keying off it hid exactly that stranded payment. The escrow's
         // deterministic id is recomputed from payment.id below regardless.
         { status: "FAILED", reservation: { isNot: null } },
+        { status: { in: outsideReservation }, reservation: { is: { status: "RESERVED" } } },
       ],
     },
-    include: { sender: { include: { wallets: true } }, recipient: { include: { wallets: true } } },
+    include: {
+      sender: { include: { wallets: true } },
+      recipient: { include: { wallets: true } },
+      reservation: { select: { status: true, amount: true, asset: true, network: true } },
+    },
     orderBy: { createdAt: "desc" },
   });
 
   const rows = await Promise.all(
-    candidates.map(async (payment) => ({
+    candidates.map(async ({ reservation, ...payment }) => ({
       payment,
+      strandedReservation:
+        reservation?.status === "RESERVED" && outsideReservation.includes(payment.status as PaymentStatus)
+          ? reservation
+          : null,
       escrowState: executorTestHooks.escrowReadFails
         ? null
         : await onchainPaymentState(payment.sourceNetwork, onchainPaymentId(payment.id)).catch(
@@ -982,7 +986,8 @@ export async function stuckPayments(): Promise<StuckPayment[]> {
     }))
   );
 
-  // Keep only the payments actually holding funds. INITIATED/SETTLED = money is
+  // An unused reservation ties up treasury even with NONE or REFUNDED escrow.
+  // Otherwise keep the existing escrow checks. INITIATED/SETTLED = money is
   // somewhere it does not belong; null = the read failed, and unknown is not the
   // same as fine, so keep it. NONE (a reservation that never escrowed — the tx
   // reverted before mining) and REFUNDED (the sender already has it back, only the
@@ -992,6 +997,7 @@ export async function stuckPayments(): Promise<StuckPayment[]> {
   // persisted after the escrow released.
   return rows.filter(
     (r) =>
+      r.strandedReservation !== null ||
       r.payment.status === "COMPENSATION_PENDING" ||
       r.payment.status === "PAYOUT_PENDING" ||
       r.escrowState === "INITIATED" ||
