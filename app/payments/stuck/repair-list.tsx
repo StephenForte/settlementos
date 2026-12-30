@@ -14,30 +14,27 @@ export interface StuckPaymentView {
   amount: string;
   sourceCurrency: string;
   sourceNetwork: string;
-  /** Live escrow state on the source chain, or null when the RPC read failed. */
+  /** Null if the source was reset or the RPC read failed. */
   escrowState: string | null;
   strandedReservation: { amount: string; asset: string; network: string } | null;
   /** Operator detail — this view is OPERATOR-only, so it is not scrubbed. */
   failureReason: string | null;
   settleTxHash: string | null;
   settleTxUrl: string | null;
-  settleTxNote: string | null;
+  sourceSuperseded: boolean;
   createdAt: string;
 }
 
 /** Why this payment is listed, in the operator's terms. */
 function diagnosis(p: StuckPaymentView): string {
-  if (p.strandedReservation) {
-    const { amount, asset, network } = p.strandedReservation;
-    return `Treasury still holds ${amount} ${asset} in reserve on ${network}. Review the reservation.`;
-  }
+  if (p.sourceSuperseded) return "Source chain reset. The original escrow is no longer available.";
   if (p.escrowState === null) return "Escrow state unreadable — the source network did not answer.";
   if (p.status === "COMPENSATION_PENDING") {
     return "Escrow was released to treasury but the compensation transfer failed. The sender is still short.";
   }
-  if (p.escrowState === "SETTLED") return "Escrow released to treasury on a payment that never settled.";
+  if (p.escrowState === "SETTLED") return "Source escrow was released to treasury.";
   if (p.escrowState === "INITIATED") return "Funds are still escrowed on-chain — the refund never landed.";
-  return `Escrow reads ${p.escrowState} on a failed payment.`;
+  return `Source escrow reads ${p.escrowState}.`;
 }
 
 export function RepairList({ payments }: { payments: StuckPaymentView[] }) {
@@ -91,17 +88,23 @@ export function RepairList({ payments }: { payments: StuckPaymentView[] }) {
                   </Link>
                   <StatusBadge status={p.status} />
                   <span className="rounded-pill border border-mute bg-canvas-soft px-2.5 py-0.5 text-[11px] text-ink-mid">
-                    escrow {p.escrowState ?? "unknown"}
+                    escrow {p.sourceSuperseded ? "unavailable" : p.escrowState ?? "unknown"}
                   </span>
                 </div>
                 <p className="text-xs text-body">
                   {p.senderName} → {p.recipientName} · {p.amount} {p.sourceCurrency} on {p.sourceNetwork}
                 </p>
                 <p className="text-xs text-warning-fg">{diagnosis(p)}</p>
+                {p.strandedReservation && (
+                  <p className="text-xs text-warning-fg">
+                    Treasury still holds {p.strandedReservation.amount} {p.strandedReservation.asset} in
+                    reserve on {p.strandedReservation.network}. Review the reservation.
+                  </p>
+                )}
                 {p.failureReason && <p className="text-xs text-body">{p.failureReason}</p>}
                 {p.settleTxHash && (
                   <div className="text-xs text-body">
-                    Settlement tx <Hash value={p.settleTxHash} href={p.settleTxUrl} note={p.settleTxNote} />
+                    Settlement tx <Hash value={p.settleTxHash} href={p.settleTxUrl} note={p.sourceSuperseded ? "chain re-genesised" : null} />
                   </div>
                 )}
               </div>
